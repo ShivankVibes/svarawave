@@ -19,6 +19,9 @@ app.use(express.json({ limit: '25mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Shared MongoDB setup (database: y5j2, collection: svarawave)
+const NINE_DAYS_MS = 9 * 24 * 60 * 60 * 1000;
+const TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000;
+
 let svarawaveCol = null;
 if (process.env.MONGODB_URI) {
   const mongoClient = new MongoClient(process.env.MONGODB_URI);
@@ -26,16 +29,79 @@ if (process.env.MONGODB_URI) {
     const dbName = process.env.MONGODB_DB || 'y5j2';
     const db = mongoClient.db(dbName);
     svarawaveCol = db.collection('svarawave');
+    await svarawaveCol.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {});
     await svarawaveCol.updateOne(
       { _id: 'app_meta' },
       { $set: { app: 'SvaraWave', updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
       { upsert: true }
     );
-    console.log(`✅ Connected to MongoDB (database: ${dbName}, collection: svarawave)`);
+    console.log(`✅ Connected to MongoDB (database: ${dbName}, collection: svarawave, 10-day TTL active)`);
   }).catch((err) => {
     console.warn('⚠️ MongoDB connection failed, continuing in-memory:', err.message);
   });
 }
+
+function getMailTransporter() {
+  const smtpUser = process.env.SMTP_USER;
+  const smtpPass = process.env.SMTP_PASS;
+  if (!smtpUser || !smtpPass) return null;
+  return nodemailer.createTransport({
+    host: process.env.SMTP_HOST || 'smtp.gmail.com',
+    port: Number(process.env.SMTP_PORT || 587),
+    secure: Number(process.env.SMTP_PORT || 587) === 465,
+    auth: { user: smtpUser, pass: smtpPass }
+  });
+}
+
+async function sendDay9ExpiryAlert(room, usedByName, usedByEmail) {
+  const recipients = new Set();
+  if (room.ownerEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(room.ownerEmail)) recipients.add(room.ownerEmail);
+  if (usedByEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(usedByEmail)) recipients.add(usedByEmail);
+  if (recipients.size === 0 && process.env.SMTP_USER) recipients.add(process.env.SMTP_USER);
+
+  console.warn(`⏰ [9TH-DAY ALERT] SvaraWave room/passcode "${room.id}" was used on Day 9 by "${usedByName}". Deleting at ${new Date(room.expiresAt).toISOString()}`);
+
+  const transporter = getMailTransporter();
+  if (!transporter || recipients.size === 0) return;
+
+  const toList = Array.from(recipients).join(', ');
+  try {
+    await transporter.sendMail({
+      from: process.env.SMTP_FROM || `SvaraWave <${process.env.SMTP_USER}>`,
+      to: toList,
+      subject: `⚠️ SvaraWave 9th-Day Alert: "${room.id}" expires in 24 hours`,
+      html: `
+        <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#0f172a;color:#f8fafc;border-radius:14px;">
+          <h2 style="margin:0 0 10px;color:#fbbf24;">⚠️ 9th-Day Usage Alert</h2>
+          <p style="color:#cbd5e1;font-size:14px;line-height:1.5;">
+            Your SvaraWave room/passcode <strong>${room.id}</strong> was just accessed by <strong>${String(usedByName || 'a participant').replace(/</g, '&lt;')}</strong> on <strong>Day 9</strong>.
+          </p>
+          <p style="color:#fca5a5;font-size:14px;line-height:1.5;">
+            Per the 10-day retention policy, this room, its passcode, and associated account data will be <strong>permanently deleted tomorrow</strong> (${new Date(room.expiresAt).toUTCString()}).
+          </p>
+        </div>
+      `
+    });
+    console.log(`📧 Sent 9th-day expiry alert email to ${toList} for room "${room.id}"`);
+  } catch (err) {
+    console.error('Failed to send 9th-day alert email:', err.message);
+  }
+}
+
+// Cleanup expired (10+ days old) rooms & passcodes every 15 minutes
+setInterval(async () => {
+  const now = Date.now();
+  for (const [rId, room] of rooms.entries()) {
+    if (now >= room.expiresAt) {
+      io.to(rId).emit('room-expired', { message: 'This room & passcode expired (10 days after creation) and have been deleted.' });
+      rooms.delete(rId);
+      console.log(`🗑️ Deleted expired SvaraWave room/passcode "${rId}" (10 days after creation)`);
+    }
+  }
+  if (svarawaveCol) {
+    await svarawaveCol.deleteMany({ type: 'room', expiresAt: { $lte: new Date(now) } }).catch(() => {});
+  }
+}, 15 * 60 * 1000);
 
 // In-memory room registry: roomId -> { hostId, locked, passcode, participants: Map<socketId, participant> }
 const rooms = new Map();
@@ -206,21 +272,60 @@ app.get('/api/rooms/:roomId', (req, res) => {
 io.on('connection', (socket) => {
   let currentRoomId = null;
 
-  socket.on('join-room', ({ roomId: rawRoomId, name, passcode, audioEnabled, videoEnabled }, ack) => {
+  socket.on('join-room', async ({ roomId: rawRoomId, name, passcode, email, audioEnabled, videoEnabled }, ack) => {
     const roomId = sanitizeRoomId(rawRoomId);
     if (!roomId) {
       return ack?.({ ok: false, error: 'Invalid room code.' });
     }
 
+    const now = Date.now();
     let room = rooms.get(roomId);
+
+    // Hydrate from MongoDB if server restarted and room is still within 10 days
+    if (!room && svarawaveCol) {
+      const dbRoom = await svarawaveCol.findOne({ type: 'room', roomId }).catch(() => null);
+      if (dbRoom) {
+        const dbExpiresAt = dbRoom.expiresAt ? new Date(dbRoom.expiresAt).getTime() : (new Date(dbRoom.createdAt).getTime() + TEN_DAYS_MS);
+        if (now >= dbExpiresAt) {
+          await svarawaveCol.deleteOne({ _id: dbRoom._id }).catch(() => {});
+        } else {
+          room = {
+            id: roomId,
+            hostId: null,
+            locked: Boolean(dbRoom.locked),
+            passcode: dbRoom.passcode || '',
+            ownerEmail: dbRoom.ownerEmail || '',
+            createdAt: new Date(dbRoom.createdAt).getTime(),
+            expiresAt: dbExpiresAt,
+            day9AlertSent: Boolean(dbRoom.day9AlertSent),
+            participants: new Map()
+          };
+          rooms.set(roomId, room);
+        }
+      }
+    }
+
+    // Delete if 10+ days old
+    if (room && now >= room.expiresAt) {
+      rooms.delete(roomId);
+      if (svarawaveCol) await svarawaveCol.deleteOne({ type: 'room', roomId }).catch(() => {});
+      room = null;
+    }
+
     const isNewRoom = !room;
 
     if (isNewRoom) {
+      const createdAt = now;
+      const expiresAt = now + TEN_DAYS_MS;
       room = {
         id: roomId,
         hostId: socket.id,
         locked: false,
         passcode: passcode ? String(passcode).trim() : '',
+        ownerEmail: email ? String(email).trim() : '',
+        createdAt,
+        expiresAt,
+        day9AlertSent: false,
         participants: new Map()
       };
       rooms.set(roomId, room);
@@ -234,30 +339,54 @@ io.on('connection', (socket) => {
       if (room.participants.size >= 12) {
         return ack?.({ ok: false, error: 'Room is at full mesh capacity (12 participants max).' });
       }
+      if (!room.hostId) {
+        room.hostId = socket.id;
+      }
     }
 
     const participant = {
       id: socket.id,
       name: String(name || 'Guest').trim().slice(0, 40) || 'Guest',
+      email: email ? String(email).trim() : '',
       audioEnabled: audioEnabled !== false,
       videoEnabled: videoEnabled !== false,
       screenSharing: false,
       handRaised: false,
       isHost: room.hostId === socket.id,
-      joinedAt: Date.now()
+      joinedAt: now
     };
 
     currentRoomId = roomId;
     room.participants.set(socket.id, participant);
     socket.join(roomId);
 
+    // 9th-Day Usage Alert check (between Day 9 and Day 10)
+    const ageMs = now - room.createdAt;
+    if (ageMs >= NINE_DAYS_MS && ageMs < TEN_DAYS_MS && !room.day9AlertSent) {
+      room.day9AlertSent = true;
+      sendDay9ExpiryAlert(room, participant.name, participant.email);
+      socket.emit('expiry-warning', {
+        message: '⚠️ Day 9 Alert: This room & passcode will be automatically deleted tomorrow (10 days after creation).'
+      });
+    }
+
     if (svarawaveCol) {
       svarawaveCol.updateOne(
         { type: 'room', roomId },
         {
-          $setOnInsert: { type: 'room', roomId, createdAt: new Date() },
-          $set: { lastActivityAt: new Date() },
-          $push: { joins: { name: participant.name, joinedAt: new Date() } }
+          $setOnInsert: {
+            type: 'room',
+            roomId,
+            passcode: room.passcode,
+            ownerEmail: room.ownerEmail,
+            createdAt: new Date(room.createdAt),
+            expiresAt: new Date(room.expiresAt)
+          },
+          $set: {
+            lastActivityAt: new Date(),
+            day9AlertSent: room.day9AlertSent
+          },
+          $push: { joins: { name: participant.name, email: participant.email, joinedAt: new Date() } }
         },
         { upsert: true }
       ).catch(() => {});
@@ -413,7 +542,7 @@ io.on('connection', (socket) => {
     sock.leave(rId);
 
     if (room.participants.size === 0) {
-      rooms.delete(rId);
+      room.hostId = null;
       return;
     }
 

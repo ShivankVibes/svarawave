@@ -258,6 +258,7 @@
       roomId: code,
       name,
       passcode,
+      email: userEmail,
       audioEnabled,
       videoEnabled
     }, (res) => {
@@ -990,6 +991,15 @@
 
   socket.on('kicked-from-room', () => {
     showToast('You were removed from the meeting by the host');
+    leaveMeeting();
+  });
+
+  socket.on('expiry-warning', ({ message }) => {
+    if (message) showToast(message);
+  });
+
+  socket.on('room-expired', ({ message }) => {
+    showToast(message || 'This room has expired after 10 days.');
     leaveMeeting();
   });
 
