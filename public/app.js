@@ -55,6 +55,18 @@
   const camBtn = document.getElementById('cam-btn');
   const screenBtn = document.getElementById('screen-btn');
   const handBtn = document.getElementById('hand-btn');
+  const recordBtn = document.getElementById('record-btn');
+  const transcribeBtn = document.getElementById('transcribe-btn');
+  const captionsBar = document.getElementById('captions-bar');
+  const userEmailInput = document.getElementById('user-email');
+  const summaryDialog = document.getElementById('summary-dialog');
+  const summaryMetaText = document.getElementById('summary-meta-text');
+  const summaryTranscriptPreview = document.getElementById('summary-transcript-preview');
+  const downloadRecordingBtn = document.getElementById('download-recording-btn');
+  const downloadTranscriptBtn = document.getElementById('download-transcript-btn');
+  const summaryEmailForm = document.getElementById('summary-email-form');
+  const summaryEmailInput = document.getElementById('summary-email-input');
+  const summaryStatusMsg = document.getElementById('summary-status-msg');
   const leaveBtn = document.getElementById('leave-btn');
   const layoutToggleBtn = document.getElementById('layout-toggle-btn');
   const dataSaverBtn = document.getElementById('data-saver-btn');
@@ -63,8 +75,10 @@
   let localStream = null;
   let screenStream = null;
   let iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+  let iceReadyPromise = null;
   let roomId = null;
   let selfUser = null;
+  let userEmail = '';
   let isRoomLocked = false;
   let audioEnabled = true;
   let videoEnabled = true;
@@ -77,6 +91,17 @@
   let timerInterval = null;
   let meetingStartMs = 0;
 
+  // Phase 3: Recording & Transcription state
+  let isRecording = false;
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let recordedBlob = null;
+  let recordAudioCtx = null;
+  let isTranscribing = false;
+  let speechRecognition = null;
+  let transcriptLog = []; // { speaker, text, time }
+  let lastCallMeta = { roomId: '', duration: '00:00', participantName: '' };
+
   // Shared AudioContext for lightweight speaker detection (avoids N contexts + 60fps RAF)
   let sharedAudioCtx = null;
 
@@ -84,14 +109,16 @@
   const peers = new Map();
 
   // Polyfill-free light-dismiss fallback for <dialog closedby="any">
-  if (!('closedBy' in HTMLDialogElement.prototype) && inviteDialog) {
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
     const outside = (e, dlg) => {
       const r = dlg.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
-    let pressedOutside = false;
-    inviteDialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, inviteDialog); });
-    inviteDialog.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e, inviteDialog)) inviteDialog.close(); });
+    for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dlg.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dlg); });
+      dlg.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e, dlg)) dlg.close(); });
+    }
   }
 
   // Fallback if Invoker Commands (`command="show-modal"`) are unsupported
@@ -197,11 +224,17 @@
     syncLobbyButtons();
   });
 
-  // Fetch ICE servers early
-  fetch('/api/ice-servers')
-    .then((r) => r.json())
-    .then((d) => { if (Array.isArray(d.iceServers)) iceServers = d.iceServers; })
-    .catch(() => {});
+  // Fetch ICE servers early and expose promise so join waits for TURN credentials
+  function ensureIceServersLoaded() {
+    if (!iceReadyPromise) {
+      iceReadyPromise = fetch('/api/ice-servers')
+        .then((r) => r.json())
+        .then((d) => { if (Array.isArray(d.iceServers)) iceServers = d.iceServers; })
+        .catch(() => {});
+    }
+    return iceReadyPromise;
+  }
+  ensureIceServersLoaded();
 
   initPreviewMedia();
 
@@ -213,10 +246,13 @@
     const name = displayNameInput.value.trim();
     const code = roomCodeInput.value.trim();
     const passcode = roomPasscodeInput.value.trim();
+    userEmail = userEmailInput ? userEmailInput.value.trim() : '';
     if (!name || !code) {
       lobbyError.textContent = 'Please enter your name and a meeting code.';
       return;
     }
+
+    await ensureIceServersLoaded();
 
     socket.emit('join-room', {
       roomId: code,
@@ -238,6 +274,8 @@
   });
 
   function enterMeetingUI(existingParticipants) {
+    transcriptLog = [];
+    recordedBlob = null;
     lobbyScreen.classList.remove('active');
     roomScreen.classList.add('active');
 
@@ -339,11 +377,20 @@
   });
 
   // ── WEBRTC PEER CONNECTIONS ─────────────────────────────────────
-  function createPeerConnection(participant, isInitiator) {
-    if (peers.has(participant.id)) return peers.get(participant.id);
+  function createPeerConnection(participant, isInitiator, forceRelay = false) {
+    if (!forceRelay && peers.has(participant.id)) return peers.get(participant.id);
+
+    if (forceRelay && peers.has(participant.id)) {
+      const old = peers.get(participant.id);
+      clearTimeout(old.relayTimer);
+      old.analyserStop?.();
+      old.pc.close();
+      peers.delete(participant.id);
+    }
 
     const pc = new RTCPeerConnection({
       iceServers,
+      iceTransportPolicy: forceRelay ? 'relay' : 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
       iceCandidatePoolSize: 4
@@ -354,9 +401,22 @@
       participant,
       stream: remoteStream,
       pendingCandidates: [],
-      analyserStop: null
+      analyserStop: null,
+      relayTimer: null,
+      forceRelay
     };
     peers.set(participant.id, peerObj);
+
+    // Phase 2: Auto-escalate to port-443 TLS TURN relay if direct P2P/STUN stalls >7s
+    if (isInitiator && !forceRelay) {
+      peerObj.relayTimer = setTimeout(() => {
+        const st = pc.iceConnectionState;
+        if (st !== 'connected' && st !== 'completed' && peers.has(participant.id)) {
+          console.warn(`ICE still "${st}" after 7s for ${participant.id}; escalating to TURN relay...`);
+          createPeerConnection(participant, true, true);
+        }
+      }, 7000);
+    }
 
     // Attach local tracks or recvonly/sendrecv transceivers so audio, video, and screen share ALWAYS negotiate
     const audioTrack = localStream?.getAudioTracks()[0] || null;
@@ -420,21 +480,26 @@
       const st = pc.iceConnectionState;
       const tile = document.getElementById(`tile-${participant.id}`);
       const connEl = tile?.querySelector('.conn-badge');
+      if (st === 'connected' || st === 'completed') {
+        clearTimeout(peerObj.relayTimer);
+      }
       if (connEl) {
         if (st === 'connected' || st === 'completed') {
           connEl.textContent = '';
           connEl.classList.add('hidden');
         } else if (st === 'failed') {
-          connEl.textContent = 'Connection failed (retrying...)';
+          connEl.textContent = 'Connection failed (retrying via relay...)';
           connEl.classList.remove('hidden');
         } else if (st === 'checking' || st === 'new') {
-          connEl.textContent = 'Connecting...';
+          connEl.textContent = forceRelay ? 'Connecting via Relay...' : 'Connecting...';
           connEl.classList.remove('hidden');
         }
       }
-      if (st === 'failed') {
-        console.warn(`ICE failed for ${participant.id}, restarting ICE...`);
-        if (isInitiator && pc.restartIce) {
+      if (st === 'failed' && isInitiator) {
+        clearTimeout(peerObj.relayTimer);
+        if (!forceRelay) {
+          createPeerConnection(participant, true, true);
+        } else if (pc.restartIce) {
           pc.restartIce();
           pc.createOffer({ iceRestart: true })
             .then((offer) => pc.setLocalDescription(offer))
@@ -928,6 +993,231 @@
     leaveMeeting();
   });
 
+  // ── PHASE 3: CALL RECORDING & LIVE TRANSCRIPTION ────────────────
+  function startCallRecording() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      recordAudioCtx = new AudioCtx();
+      const dest = recordAudioCtx.createMediaStreamDestination();
+
+      if (localStream && localStream.getAudioTracks().length > 0) {
+        recordAudioCtx.createMediaStreamSource(new MediaStream([localStream.getAudioTracks()[0]])).connect(dest);
+      }
+      for (const peerObj of peers.values()) {
+        const remoteAudio = peerObj.stream?.getAudioTracks()[0];
+        if (remoteAudio) {
+          recordAudioCtx.createMediaStreamSource(new MediaStream([remoteAudio])).connect(dest);
+        }
+      }
+
+      const mixedTracks = [...dest.stream.getAudioTracks()];
+      const activeVideo = (screenSharing && screenStream?.getVideoTracks()[0])
+        ? screenStream.getVideoTracks()[0]
+        : localStream?.getVideoTracks()[0];
+      if (activeVideo) mixedTracks.push(activeVideo);
+
+      const combinedStream = new MediaStream(mixedTracks);
+      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+        ? 'video/webm;codecs=vp8,opus'
+        : (MediaRecorder.isTypeSupported('video/webm') ? 'video/webm' : '');
+
+      recordedChunks = [];
+      recordedBlob = null;
+      mediaRecorder = mimeType ? new MediaRecorder(combinedStream, { mimeType }) : new MediaRecorder(combinedStream);
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) recordedChunks.push(e.data);
+      };
+      mediaRecorder.onstop = () => {
+        if (recordedChunks.length > 0) {
+          recordedBlob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || 'video/webm' });
+        }
+        recordAudioCtx?.close().catch(() => {});
+        recordAudioCtx = null;
+      };
+      mediaRecorder.start(1000);
+      isRecording = true;
+      recordBtn?.classList.add('recording');
+      recordBtn?.setAttribute('aria-pressed', 'true');
+      if (recordBtn) recordBtn.querySelector('.dock-label').textContent = 'Stop Rec';
+      showToast('Call recording started');
+    } catch (err) {
+      console.error('Recording error:', err);
+      showToast('Could not start recording');
+    }
+  }
+
+  function stopCallRecording() {
+    return new Promise((resolve) => {
+      if (!isRecording || !mediaRecorder) return resolve();
+      const mr = mediaRecorder;
+      const prevOnStop = mr.onstop;
+      mr.onstop = (ev) => {
+        prevOnStop?.(ev);
+        resolve();
+      };
+      if (mr.state !== 'inactive') mr.stop();
+      else resolve();
+      isRecording = false;
+      recordBtn?.classList.remove('recording');
+      recordBtn?.setAttribute('aria-pressed', 'false');
+      if (recordBtn) recordBtn.querySelector('.dock-label').textContent = 'Record';
+    });
+  }
+
+  recordBtn?.addEventListener('click', async () => {
+    if (!isRecording) {
+      startCallRecording();
+    } else {
+      await stopCallRecording();
+      showToast('Recording saved — ready to download or email after call');
+    }
+  });
+
+  function startTranscription() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      showToast('Live captions require Chrome, Edge, or Safari');
+      return;
+    }
+    speechRecognition = new SpeechRec();
+    speechRecognition.continuous = true;
+    speechRecognition.interimResults = true;
+    speechRecognition.lang = 'en-US';
+
+    speechRecognition.onresult = (event) => {
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i];
+        const text = res[0]?.transcript?.trim();
+        if (!text) continue;
+        if (res.isFinal) {
+          const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          socket.emit('transcript-line', { text, time });
+          captionsBar.textContent = `${selfUser?.name || 'You'}: ${text}`;
+          captionsBar.classList.remove('hidden');
+        } else {
+          interim = text;
+        }
+      }
+      if (interim) {
+        captionsBar.textContent = `${selfUser?.name || 'You'}: ${interim}`;
+        captionsBar.classList.remove('hidden');
+      }
+    };
+
+    speechRecognition.onend = () => {
+      if (isTranscribing) {
+        try { speechRecognition.start(); } catch (_) {}
+      }
+    };
+
+    speechRecognition.start();
+    isTranscribing = true;
+    transcribeBtn?.classList.add('highlight');
+    transcribeBtn?.setAttribute('aria-pressed', 'true');
+    showToast('Live transcription started');
+  }
+
+  function stopTranscription() {
+    isTranscribing = false;
+    try { speechRecognition?.stop(); } catch (_) {}
+    speechRecognition = null;
+    captionsBar?.classList.add('hidden');
+    transcribeBtn?.classList.remove('highlight');
+    transcribeBtn?.setAttribute('aria-pressed', 'false');
+  }
+
+  transcribeBtn?.addEventListener('click', () => {
+    if (!isTranscribing) startTranscription();
+    else stopTranscription();
+  });
+
+  socket.on('transcript-line', ({ speaker, text, time }) => {
+    transcriptLog.push({ speaker, text, time });
+    captionsBar.textContent = `${speaker}: ${text}`;
+    captionsBar.classList.remove('hidden');
+    clearTimeout(captionsBar._hideT);
+    captionsBar._hideT = setTimeout(() => {
+      if (!isTranscribing) captionsBar.classList.add('hidden');
+    }, 4500);
+  });
+
+  function blobToBase64(blob) {
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result);
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function openSummaryDialog() {
+    if (!summaryDialog) return;
+    summaryMetaText.textContent = `Room "${lastCallMeta.roomId}" • Duration ${lastCallMeta.duration}`;
+    summaryTranscriptPreview.innerHTML = transcriptLog.length
+      ? transcriptLog.map((l) => `<div><strong>${escapeHtml(l.speaker)}</strong> <small>(${escapeHtml(l.time)})</small>: ${escapeHtml(l.text)}</div>`).join('')
+      : '<em>No live transcript captured. (Click "Captions" during a call to record a live transcript.)</em>';
+
+    downloadRecordingBtn.classList.toggle('hidden', !recordedBlob);
+    downloadTranscriptBtn.classList.toggle('hidden', transcriptLog.length === 0);
+    summaryEmailInput.value = userEmail || '';
+    summaryStatusMsg.textContent = '';
+    summaryDialog.showModal();
+  }
+
+  downloadRecordingBtn?.addEventListener('click', () => {
+    if (!recordedBlob) return;
+    const url = URL.createObjectURL(recordedBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `SvaraWave-${lastCallMeta.roomId || 'call'}.webm`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  downloadTranscriptBtn?.addEventListener('click', () => {
+    if (!transcriptLog.length) return;
+    const txt = transcriptLog.map((l) => `[${l.time}] ${l.speaker}: ${l.text}`).join('\n');
+    const blob = new Blob([txt], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `SvaraWave-${lastCallMeta.roomId || 'call'}-transcript.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  summaryEmailForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const email = summaryEmailInput.value.trim();
+    if (!email) return;
+    summaryStatusMsg.textContent = 'Sending email...';
+
+    let recordingBase64 = null;
+    if (recordedBlob && recordedBlob.size <= 18 * 1024 * 1024) {
+      recordingBase64 = await blobToBase64(recordedBlob);
+    }
+
+    try {
+      const resp = await fetch('/api/send-summary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          roomId: lastCallMeta.roomId,
+          participantName: lastCallMeta.participantName,
+          duration: lastCallMeta.duration,
+          transcript: transcriptLog,
+          recordingBase64,
+          recordingMime: recordedBlob?.type || 'video/webm'
+        })
+      });
+      const data = await resp.json();
+      summaryStatusMsg.textContent = data.ok ? `✅ ${data.message}` : `⚠️ ${data.error}`;
+    } catch (err) {
+      summaryStatusMsg.textContent = `⚠️ Failed to reach server: ${err.message}`;
+    }
+  });
+
   // ── INVITE & LEAVE ──────────────────────────────────────────────
   function copyInviteLink() {
     const shareUrl = `${window.location.origin}/?room=${encodeURIComponent(roomId)}`;
@@ -937,12 +1227,22 @@
   document.getElementById('copy-invite-btn').addEventListener('click', copyInviteLink);
   document.getElementById('dialog-copy-btn').addEventListener('click', copyInviteLink);
 
-  function leaveMeeting() {
+  async function leaveMeeting() {
+    lastCallMeta = {
+      roomId: roomId || '',
+      duration: meetingTimer.textContent || '00:00',
+      participantName: selfUser?.name || 'Participant'
+    };
+
+    if (isRecording) await stopCallRecording();
+    if (isTranscribing) stopTranscription();
+
     socket.emit('leave-room');
     clearInterval(timerInterval);
     if (screenSharing) stopScreenShare();
 
     for (const peerObj of peers.values()) {
+      clearTimeout(peerObj.relayTimer);
       peerObj.analyserStop?.();
       peerObj.pc.close();
     }
@@ -954,6 +1254,10 @@
     lobbyScreen.classList.add('active');
     pinnedPeerId = null;
     roomId = null;
+
+    if (recordedBlob || transcriptLog.length > 0 || userEmail) {
+      openSummaryDialog();
+    }
   }
 
   leaveBtn.addEventListener('click', leaveMeeting);

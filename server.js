@@ -4,6 +4,8 @@ const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const path = require('path');
+const https = require('https');
+const nodemailer = require('nodemailer');
 
 const app = express();
 const server = http.createServer(app);
@@ -12,7 +14,7 @@ const io = new Server(server, {
 });
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // In-memory room registry: roomId -> { hostId, locked, passcode, participants: Map<socketId, participant> }
@@ -34,12 +36,36 @@ app.get('/api/health', (req, res) => {
   res.json({ ok: true, activeRooms: rooms.size, uptime: process.uptime() });
 });
 
-app.get('/api/ice-servers', (req, res) => {
+function fetchMeteredIce(apiKey) {
+  return new Promise((resolve) => {
+    const url = `https://dvarabell.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(apiKey)}`;
+    https.get(url, (resp) => {
+      let body = '';
+      resp.on('data', (c) => (body += c));
+      resp.on('end', () => {
+        try {
+          const parsed = JSON.parse(body);
+          if (Array.isArray(parsed) && parsed.length > 0) return resolve(parsed);
+        } catch (_) {}
+        resolve(null);
+      });
+    }).on('error', () => resolve(null));
+  });
+}
+
+app.get('/api/ice-servers', async (req, res) => {
   const iceServers = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' }
   ];
+
+  if (process.env.METERED_API_KEY) {
+    const dynamicIce = await fetchMeteredIce(process.env.METERED_API_KEY);
+    if (dynamicIce) {
+      return res.json({ iceServers: [...iceServers, ...dynamicIce] });
+    }
+  }
 
   if (process.env.TURN_URL && process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
     iceServers.push({
@@ -48,7 +74,7 @@ app.get('/api/ice-servers', (req, res) => {
       credential: process.env.TURN_CREDENTIAL
     });
   } else {
-    // Fallback Metered TURN servers for NAT / firewall traversal
+    // Global Metered TURN relays (including port 443 TLS for strict school/corporate Wi-Fi)
     const meteredAuth = {
       username: '99aca009b521a187e9e195b3',
       credential: 'vDa8w2es/fLncp15'
@@ -62,6 +88,85 @@ app.get('/api/ice-servers', (req, res) => {
   }
 
   res.json({ iceServers });
+});
+
+// Phase 3: Email Call Recording & Transcript Summary
+app.post('/api/send-summary', async (req, res) => {
+  try {
+    const { email, roomId, participantName, duration, transcript, recordingBase64, recordingMime } = req.body || {};
+    const cleanEmail = String(email || '').trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+    }
+
+    const smtpUser = process.env.SMTP_USER;
+    const smtpPass = process.env.SMTP_PASS;
+    if (!smtpUser || !smtpPass) {
+      return res.status(200).json({
+        ok: false,
+        configured: false,
+        error: 'Email server (SMTP_USER / SMTP_PASS) is not configured yet on the server. You can download your recording and transcript directly below.'
+      });
+    }
+
+    const transporter = nodemailer.createTransport({
+      host: process.env.SMTP_HOST || 'smtp.gmail.com',
+      port: Number(process.env.SMTP_PORT || 587),
+      secure: Number(process.env.SMTP_PORT || 587) === 465,
+      auth: { user: smtpUser, pass: smtpPass }
+    });
+
+    const lines = Array.isArray(transcript) ? transcript : [];
+    const transcriptHtml = lines.length
+      ? lines.map((l) => `<p style="margin:6px 0;font-family:sans-serif;font-size:14px;"><strong>${String(l.speaker || 'Speaker').replace(/</g, '&lt;')}</strong> <span style="color:#64748b;font-size:12px;">(${String(l.time || '')})</span>: ${String(l.text || '').replace(/</g, '&lt;')}</p>`).join('')
+      : '<p style="color:#64748b;font-family:sans-serif;">No live transcript lines were captured during this call.</p>';
+
+    const attachments = [];
+    if (recordingBase64 && typeof recordingBase64 === 'string') {
+      const base64Data = recordingBase64.includes(',') ? recordingBase64.split(',')[1] : recordingBase64;
+      const ext = (recordingMime || '').includes('mp4') ? 'mp4' : 'webm';
+      attachments.push({
+        filename: `SvaraWave-${sanitizeRoomId(roomId) || 'call'}.${ext}`,
+        content: Buffer.from(base64Data, 'base64'),
+        contentType: recordingMime || 'video/webm'
+      });
+    }
+    if (lines.length > 0) {
+      const txtContent = lines.map((l) => `[${l.time || ''}] ${l.speaker || 'Speaker'}: ${l.text || ''}`).join('\n');
+      attachments.push({
+        filename: `SvaraWave-${sanitizeRoomId(roomId) || 'call'}-transcript.txt`,
+        content: txtContent,
+        contentType: 'text/plain'
+      });
+    }
+
+    await transporter.sendMail({
+      from: process.env.SMTP_FROM || `SvaraWave <${smtpUser}>`,
+      to: cleanEmail,
+      subject: `SvaraWave Call Summary — Room "${roomId || 'meeting'}" (${duration || '00:00'})`,
+      html: `
+        <div style="font-family:Inter,Arial,sans-serif;max-width:640px;margin:0 auto;padding:24px;background:#0f172a;color:#f8fafc;border-radius:14px;">
+          <h2 style="margin:0 0 8px;color:#60a5fa;">SvaraWave Call Summary</h2>
+          <p style="margin:0 0 18px;color:#94a3b8;font-size:14px;">
+            Room: <strong style="color:#fff;">${String(roomId || '').replace(/</g, '&lt;')}</strong> &bull;
+            Duration: <strong style="color:#fff;">${String(duration || '00:00').replace(/</g, '&lt;')}</strong> &bull;
+            Requested by: <strong style="color:#fff;">${String(participantName || 'Participant').replace(/</g, '&lt;')}</strong>
+          </p>
+          <div style="background:#1e293b;padding:16px;border-radius:10px;border:1px solid rgba(255,255,255,0.1);">
+            <h3 style="margin:0 0 10px;font-size:15px;color:#f8fafc;">Call Transcript</h3>
+            ${transcriptHtml}
+          </div>
+          ${attachments.some((a) => a.filename.endsWith('.webm') || a.filename.endsWith('.mp4')) ? '<p style="margin-top:16px;font-size:13px;color:#34d399;">Your call recording is attached to this email.</p>' : ''}
+        </div>
+      `,
+      attachments
+    });
+
+    res.json({ ok: true, message: `Summary emailed to ${cleanEmail}!` });
+  } catch (err) {
+    console.error('Send summary email error:', err);
+    res.status(500).json({ ok: false, error: err.message || 'Failed to send email.' });
+  }
 });
 
 app.get('/api/rooms/:roomId', (req, res) => {
@@ -212,6 +317,21 @@ io.on('connection', (socket) => {
       senderId: socket.id,
       senderName: p.name,
       emoji
+    });
+  });
+
+  // Live transcript line broadcast
+  socket.on('transcript-line', ({ text, time }) => {
+    if (!currentRoomId) return;
+    const room = rooms.get(currentRoomId);
+    const p = room?.participants.get(socket.id);
+    if (!p) return;
+    const clean = String(text || '').trim().slice(0, 500);
+    if (!clean) return;
+    io.to(currentRoomId).emit('transcript-line', {
+      speaker: p.name,
+      text: clean,
+      time: String(time || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
     });
   });
 

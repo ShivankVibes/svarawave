@@ -792,6 +792,50 @@ html, body {
 .dock-btn:hover { background: rgba(255, 255, 255, 0.12); }
 .dock-btn.off { background: rgba(239, 68, 68, 0.2); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
 .dock-btn.highlight { background: rgba(59, 130, 246, 0.25); border-color: var(--accent); }
+.dock-btn.recording { background: rgba(239, 68, 68, 0.28); border-color: #ef4444; color: #fecaca; }
+
+.captions-bar {
+  position: absolute;
+  inset-block-end: 18px;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  max-inline-size: min(720px, 90%);
+  padding: 8px 16px;
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.86);
+  border: 1px solid var(--border);
+  color: #f8fafc;
+  font-size: 0.92rem;
+  text-align: center;
+  z-index: 25;
+  pointer-events: none;
+}
+
+.summary-transcript-box {
+  max-block-size: 160px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #0b1120;
+  border: 1px solid var(--border);
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--text-sub);
+  margin-block-end: 12px;
+}
+
+.summary-downloads {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-block-end: 14px;
+}
+
+.summary-email-form {
+  display: flex;
+  flex-direction: column;
+}
 
 .dock-icon { font-size: 1.15rem; }
 .dock-label { font-size: 0.72rem; font-weight: 600; }
