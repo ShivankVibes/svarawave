@@ -377,11 +377,9 @@
         // Keep sendrecv transceiver so screen sharing works even if user has no camera
         pc.addTransceiver('video', { direction: 'sendrecv' });
       }
-    } else {
-      // Responder attaches local tracks when receiving offer (see webrtc-offer handler)
-      if (audioTrack) pc.addTrack(audioTrack, localStream);
-      if (activeVideoTrack) pc.addTrack(activeVideoTrack, screenSharing && screenStream ? screenStream : localStream);
     }
+    // Note: Responder (!isInitiator) binds tracks to the offered transceivers inside `webrtc-offer`
+    // after `setRemoteDescription` to prevent duplicate/mismatched transceivers.
 
     pc.ontrack = (event) => {
       const track = event.track;
@@ -420,6 +418,20 @@
 
     pc.oniceconnectionstatechange = () => {
       const st = pc.iceConnectionState;
+      const tile = document.getElementById(`tile-${participant.id}`);
+      const connEl = tile?.querySelector('.conn-badge');
+      if (connEl) {
+        if (st === 'connected' || st === 'completed') {
+          connEl.textContent = '';
+          connEl.classList.add('hidden');
+        } else if (st === 'failed') {
+          connEl.textContent = 'Connection failed (retrying...)';
+          connEl.classList.remove('hidden');
+        } else if (st === 'checking' || st === 'new') {
+          connEl.textContent = 'Connecting...';
+          connEl.classList.remove('hidden');
+        }
+      }
       if (st === 'failed') {
         console.warn(`ICE failed for ${participant.id}, restarting ICE...`);
         if (isInitiator && pc.restartIce) {
@@ -564,6 +576,7 @@
         <div class="tile-avatar">
           <div class="avatar-circle">${(user.name || '?')[0].toUpperCase()}</div>
           <span>${escapeHtml(user.name)}</span>
+          ${user.isLocal ? '' : '<small class="conn-badge" style="color:#94a3b8;font-size:0.75rem;">Connecting...</small>'}
         </div>
         <div class="hand-badge hidden">${ICONS.hand} Hand Raised</div>
         <div class="tile-overlay-bar">

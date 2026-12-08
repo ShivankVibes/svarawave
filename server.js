@@ -47,6 +47,18 @@ app.get('/api/ice-servers', (req, res) => {
       username: process.env.TURN_USERNAME,
       credential: process.env.TURN_CREDENTIAL
     });
+  } else {
+    // Fallback Metered TURN servers for NAT / firewall traversal
+    const meteredAuth = {
+      username: '99aca009b521a187e9e195b3',
+      credential: 'vDa8w2es/fLncp15'
+    };
+    iceServers.push(
+      { urls: 'turn:a.relay.metered.ca:80', ...meteredAuth },
+      { urls: 'turn:a.relay.metered.ca:80?transport=tcp', ...meteredAuth },
+      { urls: 'turn:a.relay.metered.ca:443', ...meteredAuth },
+      { urls: 'turns:a.relay.metered.ca:443?transport=tcp', ...meteredAuth }
+    );
   }
 
   res.json({ iceServers });
