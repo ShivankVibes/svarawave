@@ -176,6 +176,106 @@ app.get('/api/ice-servers', async (req, res) => {
   res.json({ iceServers });
 });
 
+async function transcribeWithAI(recordingBase64, recordingMime) {
+  const base64Data = recordingBase64.includes(',') ? recordingBase64.split(',')[1] : recordingBase64;
+  const audioBuffer = Buffer.from(base64Data, 'base64');
+  const mime = (recordingMime || 'video/webm').split(';')[0];
+  const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+
+  // Option 1: Groq Whisper (fastest & free tier)
+  if (process.env.GROQ_API_KEY) {
+    const form = new FormData();
+    form.append('file', new Blob([audioBuffer], { type: mime }), `call.${ext}`);
+    form.append('model', 'whisper-large-v3-turbo');
+    form.append('response_format', 'verbose_json');
+
+    const resp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+      body: form
+    });
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`Groq Whisper error (${resp.status}): ${errText.slice(0, 200)}`);
+    }
+    const data = await resp.json();
+    if (Array.isArray(data.segments) && data.segments.length > 0) {
+      return data.segments.map((s) => {
+        const sec = Math.floor(s.start || 0);
+        const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+        const ss = String(sec % 60).padStart(2, '0');
+        return { speaker: 'Call Audio', time: `${mm}:${ss}`, text: String(s.text || '').trim() };
+      }).filter((x) => x.text);
+    }
+    if (data.text) {
+      return [{ speaker: 'Call Audio', time: '00:00', text: data.text.trim() }];
+    }
+    return [];
+  }
+
+  // Option 2: Gemini 2.5 Flash multimodal audio transcription
+  if (process.env.GEMINI_API_KEY) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { text: 'Transcribe this call recording accurately. Return only a JSON array of objects with keys "time" (MM:SS), "speaker" (e.g. Speaker 1, Speaker 2), and "text". If there is no speech, return [].' },
+            { inline_data: { mime_type: mime, data: base64Data } }
+          ]
+        }],
+        generationConfig: { responseMimeType: 'application/json' }
+      })
+    });
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`Gemini error (${resp.status}): ${errText.slice(0, 200)}`);
+    }
+    const data = await resp.json();
+    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+    const parsed = JSON.parse(rawText);
+    if (Array.isArray(parsed)) {
+      return parsed.map((l) => ({
+        speaker: String(l.speaker || 'Speaker'),
+        time: String(l.time || '00:00'),
+        text: String(l.text || '').trim()
+      })).filter((x) => x.text);
+    }
+    return [];
+  }
+
+  return null;
+}
+
+app.post('/api/transcribe', async (req, res) => {
+  try {
+    const { recordingBase64, recordingMime, roomId } = req.body || {};
+    if (!recordingBase64) {
+      return res.status(400).json({ ok: false, error: 'No recording provided.' });
+    }
+    const lines = await transcribeWithAI(recordingBase64, recordingMime);
+    if (lines === null) {
+      return res.status(200).json({
+        ok: false,
+        configured: false,
+        error: 'Set GROQ_API_KEY or GEMINI_API_KEY on the server for AI audio transcription.'
+      });
+    }
+    if (svarawaveCol && roomId && lines.length > 0) {
+      svarawaveCol.updateOne(
+        { type: 'room', roomId: sanitizeRoomId(roomId) },
+        { $set: { aiTranscript: lines, transcribedAt: new Date() } }
+      ).catch(() => {});
+    }
+    res.json({ ok: true, transcript: lines });
+  } catch (err) {
+    console.error('AI transcribe error:', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 // Phase 3: Email Call Recording & Transcript Summary
 app.post('/api/send-summary', async (req, res) => {
   try {
@@ -202,7 +302,15 @@ app.post('/api/send-summary', async (req, res) => {
       auth: { user: smtpUser, pass: smtpPass }
     });
 
-    const lines = Array.isArray(transcript) ? transcript : [];
+    let lines = Array.isArray(transcript) ? transcript : [];
+    if (lines.length === 0 && recordingBase64) {
+      try {
+        const aiLines = await transcribeWithAI(recordingBase64, recordingMime);
+        if (Array.isArray(aiLines) && aiLines.length > 0) lines = aiLines;
+      } catch (e) {
+        console.warn('Auto AI transcribe during email failed:', e.message);
+      }
+    }
     const transcriptHtml = lines.length
       ? lines.map((l) => `<p style="margin:6px 0;font-family:sans-serif;font-size:14px;"><strong>${String(l.speaker || 'Speaker').replace(/</g, '&lt;')}</strong> <span style="color:#64748b;font-size:12px;">(${String(l.time || '')})</span>: ${String(l.text || '').replace(/</g, '&lt;')}</p>`).join('')
       : '<p style="color:#64748b;font-family:sans-serif;">No live transcript lines were captured during this call.</p>';

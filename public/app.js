@@ -64,6 +64,7 @@
   const summaryTranscriptPreview = document.getElementById('summary-transcript-preview');
   const downloadRecordingBtn = document.getElementById('download-recording-btn');
   const downloadTranscriptBtn = document.getElementById('download-transcript-btn');
+  const aiTranscribeBtn = document.getElementById('ai-transcribe-btn');
   const summaryEmailForm = document.getElementById('summary-email-form');
   const summaryEmailInput = document.getElementById('summary-email-input');
   const summaryStatusMsg = document.getElementById('summary-status-msg');
@@ -1160,18 +1161,64 @@
     });
   }
 
+  function renderSummaryTranscript() {
+    summaryTranscriptPreview.innerHTML = transcriptLog.length
+      ? transcriptLog.map((l) => `<div><strong>${escapeHtml(l.speaker)}</strong> <small>(${escapeHtml(l.time)})</small>: ${escapeHtml(l.text)}</div>`).join('')
+      : '<em>No transcript yet. Click "AI Transcribe Recording" or enable "Captions" during your next call.</em>';
+    downloadTranscriptBtn.classList.toggle('hidden', transcriptLog.length === 0);
+  }
+
+  async function runAITranscription() {
+    if (!recordedBlob) return;
+    if (recordedBlob.size > 18 * 1024 * 1024) {
+      summaryStatusMsg.textContent = 'Recording exceeds 18 MB upload limit for AI transcription.';
+      return;
+    }
+    aiTranscribeBtn.disabled = true;
+    aiTranscribeBtn.textContent = 'Transcribing audio...';
+    try {
+      const recordingBase64 = await blobToBase64(recordedBlob);
+      const resp = await fetch('/api/transcribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          recordingBase64,
+          recordingMime: recordedBlob.type || 'video/webm',
+          roomId: lastCallMeta.roomId
+        })
+      });
+      const data = await resp.json();
+      if (data.ok && Array.isArray(data.transcript)) {
+        transcriptLog = data.transcript;
+        renderSummaryTranscript();
+        summaryStatusMsg.textContent = `AI transcribed ${transcriptLog.length} segment(s).`;
+      } else {
+        summaryStatusMsg.textContent = data.error || 'AI transcription unavailable.';
+      }
+    } catch (err) {
+      summaryStatusMsg.textContent = `Transcription error: ${err.message}`;
+    } finally {
+      aiTranscribeBtn.disabled = false;
+      aiTranscribeBtn.textContent = 'AI Transcribe Recording';
+    }
+  }
+
+  aiTranscribeBtn?.addEventListener('click', runAITranscription);
+
   function openSummaryDialog() {
     if (!summaryDialog) return;
     summaryMetaText.textContent = `Room "${lastCallMeta.roomId}" • Duration ${lastCallMeta.duration}`;
-    summaryTranscriptPreview.innerHTML = transcriptLog.length
-      ? transcriptLog.map((l) => `<div><strong>${escapeHtml(l.speaker)}</strong> <small>(${escapeHtml(l.time)})</small>: ${escapeHtml(l.text)}</div>`).join('')
-      : '<em>No live transcript captured. (Click "Captions" during a call to record a live transcript.)</em>';
+    renderSummaryTranscript();
 
+    aiTranscribeBtn.classList.toggle('hidden', !recordedBlob);
     downloadRecordingBtn.classList.toggle('hidden', !recordedBlob);
-    downloadTranscriptBtn.classList.toggle('hidden', transcriptLog.length === 0);
     summaryEmailInput.value = userEmail || '';
     summaryStatusMsg.textContent = '';
     summaryDialog.showModal();
+
+    if (recordedBlob && transcriptLog.length === 0) {
+      runAITranscription();
+    }
   }
 
   downloadRecordingBtn?.addEventListener('click', () => {
