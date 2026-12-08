@@ -6,6 +6,7 @@ const cors = require('cors');
 const path = require('path');
 const https = require('https');
 const nodemailer = require('nodemailer');
+const { MongoClient } = require('mongodb');
 
 const app = express();
 const server = http.createServer(app);
@@ -16,6 +17,25 @@ const io = new Server(server, {
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
+
+// Shared MongoDB setup (database: y5j2, collection: svarawave)
+let svarawaveCol = null;
+if (process.env.MONGODB_URI) {
+  const mongoClient = new MongoClient(process.env.MONGODB_URI);
+  mongoClient.connect().then(async () => {
+    const dbName = process.env.MONGODB_DB || 'y5j2';
+    const db = mongoClient.db(dbName);
+    svarawaveCol = db.collection('svarawave');
+    await svarawaveCol.updateOne(
+      { _id: 'app_meta' },
+      { $set: { app: 'SvaraWave', updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+      { upsert: true }
+    );
+    console.log(`✅ Connected to MongoDB (database: ${dbName}, collection: svarawave)`);
+  }).catch((err) => {
+    console.warn('⚠️ MongoDB connection failed, continuing in-memory:', err.message);
+  });
+}
 
 // In-memory room registry: roomId -> { hostId, locked, passcode, participants: Map<socketId, participant> }
 const rooms = new Map();
@@ -231,6 +251,18 @@ io.on('connection', (socket) => {
     room.participants.set(socket.id, participant);
     socket.join(roomId);
 
+    if (svarawaveCol) {
+      svarawaveCol.updateOne(
+        { type: 'room', roomId },
+        {
+          $setOnInsert: { type: 'room', roomId, createdAt: new Date() },
+          $set: { lastActivityAt: new Date() },
+          $push: { joins: { name: participant.name, joinedAt: new Date() } }
+        },
+        { upsert: true }
+      ).catch(() => {});
+    }
+
     // Send existing participants to the newcomer so they initiate WebRTC offers
     const existing = getRoomSnapshot(room).filter((p) => p.id !== socket.id);
 
@@ -328,11 +360,18 @@ io.on('connection', (socket) => {
     if (!p) return;
     const clean = String(text || '').trim().slice(0, 500);
     if (!clean) return;
-    io.to(currentRoomId).emit('transcript-line', {
+    const entry = {
       speaker: p.name,
       text: clean,
       time: String(time || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
-    });
+    };
+    if (svarawaveCol) {
+      svarawaveCol.updateOne(
+        { type: 'room', roomId: currentRoomId },
+        { $push: { transcript: entry } }
+      ).catch(() => {});
+    }
+    io.to(currentRoomId).emit('transcript-line', entry);
   });
 
   // Host controls
