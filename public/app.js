@@ -358,32 +358,77 @@
     };
     peers.set(participant.id, peerObj);
 
-    // Attach local tracks (or screen track if currently sharing)
-    if (localStream) {
-      localStream.getTracks().forEach((track) => {
-        if (track.kind === 'video' && screenSharing && screenStream) {
-          const scrTrack = screenStream.getVideoTracks()[0];
-          if (scrTrack) {
-            pc.addTrack(scrTrack, screenStream);
-            return;
-          }
-        }
-        pc.addTrack(track, localStream);
-      });
+    // Attach local tracks or recvonly/sendrecv transceivers so audio, video, and screen share ALWAYS negotiate
+    const audioTrack = localStream?.getAudioTracks()[0] || null;
+    const activeVideoTrack = (screenSharing && screenStream?.getVideoTracks()[0])
+      ? screenStream.getVideoTracks()[0]
+      : (localStream?.getVideoTracks()[0] || null);
+
+    if (isInitiator) {
+      if (audioTrack) {
+        pc.addTrack(audioTrack, localStream);
+      } else {
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+      }
+
+      if (activeVideoTrack) {
+        pc.addTrack(activeVideoTrack, screenSharing && screenStream ? screenStream : localStream);
+      } else {
+        // Keep sendrecv transceiver so screen sharing works even if user has no camera
+        pc.addTransceiver('video', { direction: 'sendrecv' });
+      }
+    } else {
+      // Responder attaches local tracks when receiving offer (see webrtc-offer handler)
+      if (audioTrack) pc.addTrack(audioTrack, localStream);
+      if (activeVideoTrack) pc.addTrack(activeVideoTrack, screenSharing && screenStream ? screenStream : localStream);
     }
 
     pc.ontrack = (event) => {
-      event.streams[0]?.getTracks().forEach((t) => {
-        if (!remoteStream.getTracks().some((rt) => rt.id === t.id)) {
-          remoteStream.addTrack(t);
-        }
-      });
-      const vid = document.querySelector(`#tile-${CSS.escape(participant.id)} video`);
-      if (vid && vid.srcObject !== remoteStream) {
-        vid.srcObject = remoteStream;
+      const track = event.track;
+      if (track && !remoteStream.getTracks().some((rt) => rt.id === track.id)) {
+        remoteStream.addTrack(track);
       }
+      if (event.streams?.[0]) {
+        event.streams[0].getTracks().forEach((t) => {
+          if (!remoteStream.getTracks().some((rt) => rt.id === t.id)) {
+            remoteStream.addTrack(t);
+          }
+        });
+      }
+
+      const vid = document.querySelector(`#tile-${CSS.escape(participant.id)} video`);
+      if (vid) {
+        if (vid.srcObject !== remoteStream) {
+          vid.srcObject = remoteStream;
+        }
+        vid.play().catch(() => {
+          showToast('Tap anywhere to enable meeting audio');
+        });
+      }
+
+      if (track?.kind === 'video') {
+        track.onunmute = () => {
+          const tile = document.getElementById(`tile-${participant.id}`);
+          if (tile) tile.querySelector('.tile-avatar')?.classList.add('hidden');
+        };
+      }
+
       if (!peerObj.analyserStop && remoteStream.getAudioTracks().length > 0) {
         peerObj.analyserStop = attachSpeakerDetector(participant.id, remoteStream);
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const st = pc.iceConnectionState;
+      if (st === 'failed') {
+        console.warn(`ICE failed for ${participant.id}, restarting ICE...`);
+        if (isInitiator && pc.restartIce) {
+          pc.restartIce();
+          pc.createOffer({ iceRestart: true })
+            .then((offer) => pc.setLocalDescription(offer))
+            .then(() => socket.emit('webrtc-offer', { to: participant.id, sdp: pc.localDescription }))
+            .catch(() => {});
+        }
       }
     };
 
@@ -427,6 +472,24 @@
     }
     const { pc } = peerObj;
     await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+
+    // Ensure responder's audio/video tracks are bound to the negotiated transceivers
+    const audioTrack = localStream?.getAudioTracks()[0] || null;
+    const activeVideoTrack = (screenSharing && screenStream?.getVideoTracks()[0])
+      ? screenStream.getVideoTracks()[0]
+      : (localStream?.getVideoTracks()[0] || null);
+
+    for (const t of pc.getTransceivers()) {
+      const kind = t.receiver?.track?.kind;
+      if (kind === 'audio' && audioTrack && !t.sender.track) {
+        await t.sender.replaceTrack(audioTrack).catch(() => {});
+        t.direction = 'sendrecv';
+      } else if (kind === 'video' && activeVideoTrack && !t.sender.track) {
+        await t.sender.replaceTrack(activeVideoTrack).catch(() => {});
+        t.direction = 'sendrecv';
+      }
+    }
+
     while (peerObj.pendingCandidates.length) {
       await pc.addIceCandidate(new RTCIceCandidate(peerObj.pendingCandidates.shift()));
     }
@@ -434,6 +497,13 @@
     await pc.setLocalDescription(answer);
     socket.emit('webrtc-answer', { to: from, sdp: pc.localDescription });
   });
+
+  // Unlock remote media playback on first user interaction if browser autoplay blocked it
+  document.addEventListener('pointerdown', () => {
+    document.querySelectorAll('.video-tile:not(.local) video').forEach((v) => {
+      if (v.paused && v.srcObject) v.play().catch(() => {});
+    });
+  }, { passive: true });
 
   socket.on('webrtc-answer', async ({ from, sdp }) => {
     const peerObj = peers.get(from);
@@ -617,6 +687,13 @@
     broadcastMediaState();
   });
 
+  function getVideoSender(pc) {
+    const byTrack = pc.getSenders().find((s) => s.track?.kind === 'video');
+    if (byTrack) return byTrack;
+    const byTransceiver = pc.getTransceivers().find((t) => t.receiver?.track?.kind === 'video');
+    return byTransceiver?.sender || null;
+  }
+
   screenBtn.addEventListener('click', async () => {
     if (!screenSharing) {
       try {
@@ -624,9 +701,16 @@
         const screenTrack = screenStream.getVideoTracks()[0];
         screenTrack.onended = () => stopScreenShare();
 
-        for (const { pc } of peers.values()) {
-          const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
-          if (sender) await sender.replaceTrack(screenTrack);
+        for (const [peerId, { pc }] of peers.entries()) {
+          const sender = getVideoSender(pc);
+          if (sender) {
+            await sender.replaceTrack(screenTrack);
+          } else {
+            pc.addTrack(screenTrack, screenStream);
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            socket.emit('webrtc-offer', { to: peerId, sdp: pc.localDescription });
+          }
         }
 
         const localVid = document.querySelector('#tile-local video');
@@ -652,8 +736,8 @@
     const camTrack = localStream?.getVideoTracks()[0] || null;
 
     for (const { pc } of peers.values()) {
-      const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
-      if (sender && camTrack) await sender.replaceTrack(camTrack);
+      const sender = getVideoSender(pc);
+      if (sender) await sender.replaceTrack(camTrack);
     }
 
     const localVid = document.querySelector('#tile-local video');
