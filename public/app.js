@@ -1247,6 +1247,8 @@
     e.preventDefault();
     const email = summaryEmailInput.value.trim();
     if (!email) return;
+    const sendBtn = document.getElementById('send-summary-btn');
+    if (sendBtn) sendBtn.disabled = true;
     summaryStatusMsg.textContent = 'Sending email...';
 
     let recordingBase64 = null;
@@ -1254,10 +1256,14 @@
       recordingBase64 = await blobToBase64(recordedBlob);
     }
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 18000);
+
     try {
       const resp = await fetch('/api/send-summary', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           email,
           roomId: lastCallMeta.roomId,
@@ -1271,7 +1277,12 @@
       const data = await resp.json();
       summaryStatusMsg.textContent = data.ok ? `✅ ${data.message}` : `⚠️ ${data.error}`;
     } catch (err) {
-      summaryStatusMsg.textContent = `⚠️ Failed to reach server: ${err.message}`;
+      summaryStatusMsg.textContent = err.name === 'AbortError'
+        ? '⚠️ Request timed out. On Render Free Tier, set RESEND_API_KEY (SMTP ports 465/587 are blocked).'
+        : `⚠️ Failed to reach server: ${err.message}`;
+    } finally {
+      clearTimeout(timeoutId);
+      if (sendBtn) sendBtn.disabled = false;
     }
   });
 

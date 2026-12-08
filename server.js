@@ -49,8 +49,63 @@ function getMailTransporter() {
     host: process.env.SMTP_HOST || 'smtp.gmail.com',
     port: Number(process.env.SMTP_PORT || 587),
     secure: Number(process.env.SMTP_PORT || 587) === 465,
-    auth: { user: smtpUser, pass: smtpPass }
+    auth: { user: smtpUser, pass: smtpPass },
+    connectionTimeout: 7000,
+    greetingTimeout: 7000,
+    socketTimeout: 10000
   });
+}
+
+async function sendEmailUnified({ to, subject, html, attachments = [] }) {
+  // Prefer HTTPS-based Resend API if configured (works on Render Free Tier where SMTP 465/587 is blocked)
+  if (process.env.RESEND_API_KEY) {
+    const payload = {
+      from: process.env.RESEND_FROM || 'SvaraWave <onboarding@resend.dev>',
+      to: Array.isArray(to) ? to : [to],
+      subject,
+      html,
+      attachments: attachments.map((a) => ({
+        filename: a.filename,
+        content: Buffer.isBuffer(a.content) ? a.content.toString('base64') : Buffer.from(String(a.content)).toString('base64')
+      }))
+    };
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${process.env.RESEND_API_KEY}`
+      },
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.message || `Resend error (${resp.status})`);
+    }
+    return { provider: 'resend', id: data.id };
+  }
+
+  const transporter = getMailTransporter();
+  if (!transporter) {
+    const err = new Error('No email provider configured (set RESEND_API_KEY or SMTP_USER/SMTP_PASS).');
+    err.notConfigured = true;
+    throw err;
+  }
+
+  try {
+    await transporter.sendMail({
+      from: process.env.SMTP_FROM || `SvaraWave <${process.env.SMTP_USER}>`,
+      to: Array.isArray(to) ? to.join(', ') : to,
+      subject,
+      html,
+      attachments
+    });
+    return { provider: 'smtp' };
+  } catch (err) {
+    if (err.code === 'ETIMEDOUT' || err.code === 'ECONNREFUSED' || /timeout/i.test(err.message)) {
+      throw new Error('SMTP connection timed out (Render Free Tier blocks outbound SMTP ports 465/587). Add RESEND_API_KEY on Render to send emails over HTTPS.');
+    }
+    throw err;
+  }
 }
 
 async function sendDay9ExpiryAlert(room, usedByName, usedByEmail) {
@@ -61,13 +116,11 @@ async function sendDay9ExpiryAlert(room, usedByName, usedByEmail) {
 
   console.warn(`⏰ [9TH-DAY ALERT] SvaraWave room/passcode "${room.id}" was used on Day 9 by "${usedByName}". Deleting at ${new Date(room.expiresAt).toISOString()}`);
 
-  const transporter = getMailTransporter();
-  if (!transporter || recipients.size === 0) return;
+  if (recipients.size === 0) return;
 
-  const toList = Array.from(recipients).join(', ');
+  const toList = Array.from(recipients);
   try {
-    await transporter.sendMail({
-      from: process.env.SMTP_FROM || `SvaraWave <${process.env.SMTP_USER}>`,
+    await sendEmailUnified({
       to: toList,
       subject: `⚠️ SvaraWave 9th-Day Alert: "${room.id}" expires in 24 hours`,
       html: `
@@ -82,7 +135,7 @@ async function sendDay9ExpiryAlert(room, usedByName, usedByEmail) {
         </div>
       `
     });
-    console.log(`📧 Sent 9th-day expiry alert email to ${toList} for room "${room.id}"`);
+    console.log(`📧 Sent 9th-day expiry alert email to ${toList.join(', ')} for room "${room.id}"`);
   } catch (err) {
     console.error('Failed to send 9th-day alert email:', err.message);
   }
@@ -316,22 +369,13 @@ app.post('/api/send-summary', async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
     }
 
-    const smtpUser = process.env.SMTP_USER;
-    const smtpPass = process.env.SMTP_PASS;
-    if (!smtpUser || !smtpPass) {
+    if (!process.env.RESEND_API_KEY && (!process.env.SMTP_USER || !process.env.SMTP_PASS)) {
       return res.status(200).json({
         ok: false,
         configured: false,
-        error: 'Email server (SMTP_USER / SMTP_PASS) is not configured yet on the server. You can download your recording and transcript directly below.'
+        error: 'Email provider is not configured yet (add RESEND_API_KEY on Render, or SMTP_USER/SMTP_PASS locally).'
       });
     }
-
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp.gmail.com',
-      port: Number(process.env.SMTP_PORT || 587),
-      secure: Number(process.env.SMTP_PORT || 587) === 465,
-      auth: { user: smtpUser, pass: smtpPass }
-    });
 
     let lines = Array.isArray(transcript) ? transcript : [];
     if (lines.length === 0 && recordingBase64) {
@@ -369,8 +413,7 @@ app.post('/api/send-summary', async (req, res) => {
       });
     }
 
-    await transporter.sendMail({
-      from: process.env.SMTP_FROM || `SvaraWave <${smtpUser}>`,
+    await sendEmailUnified({
       to: cleanEmail,
       subject: `SvaraWave Call Summary — Room "${roomId || 'meeting'}" (${duration || '00:00'})`,
       html: `
