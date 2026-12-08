@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>SvaraWave — Instant WebRTC Video Conferencing</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- ══════════════════ LOBBY / PRE-JOIN SCREEN ══════════════════ -->
+  <main id="lobby-screen" class="lobby-screen active">
+    <header class="lobby-header">
+      <div class="brand">
+        <div class="brand-badge">🌊</div>
+        <div>
+          <span class="brand-name">Svara<span>Wave</span></span>
+          <span class="brand-sub">Peer-to-Peer WebRTC Rooms</span>
+        </div>
+      </div>
+      <div class="status-pill" id="server-status">
+        <span class="dot"></span> Ready
+      </div>
+    </header>
+
+    <section class="lobby-grid">
+      <!-- Left: Camera & Mic Preview -->
+      <div class="preview-card">
+        <div class="preview-video-wrap">
+          <video id="preview-video" autoplay playsinline muted></video>
+          <div id="preview-off-overlay" class="preview-off-overlay hidden">
+            <div class="avatar-circle" id="preview-avatar">?</div>
+            <span>Camera is off</span>
+          </div>
+          <div class="preview-controls">
+            <button type="button" id="lobby-mic-btn" class="ctrl-pill active" aria-pressed="true" title="Toggle Microphone">
+              <span class="icon">🎤</span>
+              <span class="label">Mic On</span>
+            </button>
+            <button type="button" id="lobby-cam-btn" class="ctrl-pill active" aria-pressed="true" title="Toggle Camera">
+              <span class="icon">📹</span>
+              <span class="label">Cam On</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="device-selectors">
+          <label class="device-field">
+            <span>Microphone</span>
+            <select id="mic-select"></select>
+          </label>
+          <label class="device-field">
+            <span>Camera</span>
+            <select id="cam-select"></select>
+          </label>
+        </div>
+      </div>
+
+      <!-- Right: Join / Create Meeting Form -->
+      <div class="join-card">
+        <h1>Start or join a video meeting</h1>
+        <p class="join-sub">Encrypted peer-to-peer WebRTC video, screen sharing, and live chat — zero downloads required.</p>
+
+        <form id="join-form" class="join-form">
+          <label class="field">
+            <span>Your Name</span>
+            <input type="text" id="display-name" placeholder="e.g. Shivank" maxlength="40" required autocomplete="name">
+          </label>
+
+          <label class="field">
+            <span>Meeting Code</span>
+            <div class="code-row">
+              <input type="text" id="room-code" placeholder="e.g. team-sync-01" maxlength="40" required>
+              <button type="button" id="gen-code-btn" class="btn-ghost" title="Generate random room code">✨ New Code</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span>Passcode <small>(optional — sets passcode if creating)</small></span>
+            <input type="password" id="room-passcode" placeholder="Leave blank for open room" maxlength="32">
+          </label>
+
+          <p id="lobby-error" class="form-error" role="alert" aria-live="polite"></p>
+
+          <button type="submit" id="join-btn" class="btn-primary">
+            Join Meeting &rarr;
+          </button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <!-- ══════════════════ ACTIVE MEETING ROOM ══════════════════ -->
+  <section id="room-screen" class="room-screen" aria-label="Meeting Room">
+    <!-- Top Bar -->
+    <header class="room-topbar">
+      <div class="room-meta">
+        <span class="live-dot"></span>
+        <strong id="room-title">room</strong>
+        <span id="lock-badge" class="badge-lock hidden" title="Room is locked">🔒 Locked</span>
+        <span id="meeting-timer" class="timer">00:00</span>
+      </div>
+
+      <div class="room-top-actions">
+        <button type="button" id="copy-invite-btn" class="btn-chip">🔗 Copy Invite</button>
+        <button type="button" id="layout-toggle-btn" class="btn-chip">⊞ Gallery</button>
+        <button type="button" id="participants-btn" class="btn-chip">👥 <span id="participant-count">1</span></button>
+        <button type="button" id="chat-btn" class="btn-chip">💬 Chat <span id="chat-badge" class="unread-badge hidden">0</span></button>
+      </div>
+    </header>
+
+    <!-- Main Stage + Optional Side Drawer -->
+    <div class="room-body">
+      <div id="video-stage" class="video-stage" data-count="1">
+        <!-- Video tiles injected dynamically -->
+      </div>
+
+      <!-- Floating Reactions Layer -->
+      <div id="reactions-layer" class="reactions-layer" aria-hidden="true"></div>
+
+      <!-- Side Drawer (Chat / Participants) -->
+      <aside id="side-drawer" class="side-drawer hidden" aria-label="Meeting Panel">
+        <div class="drawer-header">
+          <div class="drawer-tabs">
+            <button type="button" class="drawer-tab active" data-tab="chat">Chat</button>
+            <button type="button" class="drawer-tab" data-tab="people">Participants</button>
+          </div>
+          <button type="button" id="close-drawer-btn" class="icon-btn" aria-label="Close panel">✕</button>
+        </div>
+
+        <!-- Chat Tab -->
+        <div id="tab-chat" class="drawer-content active">
+          <div id="chat-messages" class="chat-messages"></div>
+          <form id="chat-form" class="chat-form">
+            <input type="text" id="chat-input" placeholder="Send a message to everyone..." maxlength="1000" autocomplete="off">
+            <button type="submit" class="btn-send">Send</button>
+          </form>
+        </div>
+
+        <!-- Participants Tab -->
+        <div id="tab-people" class="drawer-content">
+          <div id="host-controls-bar" class="host-controls-bar hidden">
+            <button type="button" id="toggle-lock-btn" class="btn-chip full-width">🔒 Lock Meeting</button>
+          </div>
+          <ul id="participants-list" class="participants-list"></ul>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Bottom Control Dock -->
+    <footer class="control-dock">
+      <div class="dock-group">
+        <button type="button" id="mic-btn" class="dock-btn active" aria-pressed="true">
+          <span class="dock-icon">🎤</span>
+          <span class="dock-label">Mute</span>
+        </button>
+        <button type="button" id="cam-btn" class="dock-btn active" aria-pressed="true">
+          <span class="dock-icon">📹</span>
+          <span class="dock-label">Stop Video</span>
+        </button>
+        <button type="button" id="screen-btn" class="dock-btn" aria-pressed="false">
+          <span class="dock-icon">🖥️</span>
+          <span class="dock-label">Share Screen</span>
+        </button>
+        <button type="button" id="hand-btn" class="dock-btn" aria-pressed="false">
+          <span class="dock-icon">✋</span>
+          <span class="dock-label">Raise Hand</span>
+        </button>
+        <div class="reaction-picker-wrap">
+          <button type="button" id="react-toggle-btn" class="dock-btn" popovertarget="reaction-popover">
+            <span class="dock-icon">😊</span>
+            <span class="dock-label">React</span>
+          </button>
+          <div id="reaction-popover" popover="auto" class="reaction-popover">
+            <button type="button" class="emoji-btn" data-emoji="👏">👏</button>
+            <button type="button" class="emoji-btn" data-emoji="❤️">❤️</button>
+            <button type="button" class="emoji-btn" data-emoji="😂">😂</button>
+            <button type="button" class="emoji-btn" data-emoji="👍">👍</button>
+            <button type="button" class="emoji-btn" data-emoji="🎉">🎉</button>
+            <button type="button" class="emoji-btn" data-emoji="🔥">🔥</button>
+          </div>
+        </div>
+        <button type="button" id="invite-modal-btn" class="dock-btn" command="show-modal" commandfor="invite-dialog">
+          <span class="dock-icon">➕</span>
+          <span class="dock-label">Invite</span>
+        </button>
+      </div>
+
+      <button type="button" id="leave-btn" class="btn-leave">Leave</button>
+    </footer>
+  </section>
+
+  <!-- Native <dialog> for Invite Modal -->
+  <dialog id="invite-dialog" class="modal-dialog" closedby="any" aria-labelledby="invite-dialog-title">
+    <h1 id="invite-dialog-title">Invite others to this meeting</h1>
+    <p class="dialog-sub">Share the link or room code below. Anyone with the link can join directly in their browser.</p>
+    <div class="invite-box">
+      <code id="invite-url-text"></code>
+      <button type="button" id="dialog-copy-btn" class="btn-primary small">Copy Link</button>
+    </div>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="close" class="btn-ghost" autofocus>Done</button>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
