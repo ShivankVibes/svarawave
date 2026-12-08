@@ -249,6 +249,36 @@ async function transcribeWithAI(recordingBase64, recordingMime) {
   return null;
 }
 
+async function summarizeWithGroq(lines) {
+  if (!process.env.GROQ_API_KEY || !Array.isArray(lines) || lines.length === 0) return null;
+  const plain = lines.map((l) => `[${l.time || '00:00'}] ${l.speaker || 'Speaker'}: ${l.text || ''}`).join('\n').slice(0, 12000);
+  try {
+    const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${process.env.GROQ_API_KEY}`
+      },
+      body: JSON.stringify({
+        model: 'llama-3.3-70b-versatile',
+        temperature: 0.2,
+        messages: [
+          {
+            role: 'system',
+            content: 'Summarize this video call transcript concisely with: 1) Key Summary (2-3 bullets), and 2) Action Items (if any). Keep it clean plain text.'
+          },
+          { role: 'user', content: plain }
+        ]
+      })
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data?.choices?.[0]?.message?.content?.trim() || null;
+  } catch (_) {
+    return null;
+  }
+}
+
 app.post('/api/transcribe', async (req, res) => {
   try {
     const { recordingBase64, recordingMime, roomId } = req.body || {};
@@ -263,13 +293,14 @@ app.post('/api/transcribe', async (req, res) => {
         error: 'Set GROQ_API_KEY or GEMINI_API_KEY on the server for AI audio transcription.'
       });
     }
+    const summary = await summarizeWithGroq(lines);
     if (svarawaveCol && roomId && lines.length > 0) {
       svarawaveCol.updateOne(
         { type: 'room', roomId: sanitizeRoomId(roomId) },
-        { $set: { aiTranscript: lines, transcribedAt: new Date() } }
+        { $set: { aiTranscript: lines, aiSummary: summary || '', transcribedAt: new Date() } }
       ).catch(() => {});
     }
-    res.json({ ok: true, transcript: lines });
+    res.json({ ok: true, transcript: lines, summary });
   } catch (err) {
     console.error('AI transcribe error:', err.message);
     res.status(500).json({ ok: false, error: err.message });
@@ -311,6 +342,10 @@ app.post('/api/send-summary', async (req, res) => {
         console.warn('Auto AI transcribe during email failed:', e.message);
       }
     }
+    const aiSummary = await summarizeWithGroq(lines);
+    const summaryHtml = aiSummary
+      ? `<div style="background:#1e293b;padding:16px;border-radius:10px;border:1px solid rgba(96,165,250,0.35);margin-bottom:14px;"><h3 style="margin:0 0 8px;font-size:15px;color:#60a5fa;">AI Meeting Summary</h3><pre style="margin:0;white-space:pre-wrap;font-family:Inter,Arial,sans-serif;font-size:13px;line-height:1.5;color:#e2e8f0;">${aiSummary.replace(/</g, '&lt;')}</pre></div>`
+      : '';
     const transcriptHtml = lines.length
       ? lines.map((l) => `<p style="margin:6px 0;font-family:sans-serif;font-size:14px;"><strong>${String(l.speaker || 'Speaker').replace(/</g, '&lt;')}</strong> <span style="color:#64748b;font-size:12px;">(${String(l.time || '')})</span>: ${String(l.text || '').replace(/</g, '&lt;')}</p>`).join('')
       : '<p style="color:#64748b;font-family:sans-serif;">No live transcript lines were captured during this call.</p>';
@@ -346,6 +381,7 @@ app.post('/api/send-summary', async (req, res) => {
             Duration: <strong style="color:#fff;">${String(duration || '00:00').replace(/</g, '&lt;')}</strong> &bull;
             Requested by: <strong style="color:#fff;">${String(participantName || 'Participant').replace(/</g, '&lt;')}</strong>
           </p>
+          ${summaryHtml}
           <div style="background:#1e293b;padding:16px;border-radius:10px;border:1px solid rgba(255,255,255,0.1);">
             <h3 style="margin:0 0 10px;font-size:15px;color:#f8fafc;">Call Transcript</h3>
             ${transcriptHtml}
