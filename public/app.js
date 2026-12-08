@@ -2,6 +2,20 @@
 (() => {
   const socket = io();
 
+  const ICONS = {
+    mic: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>',
+    micOff: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg>',
+    cam: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>',
+    camOff: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.66 6H14a2 2 0 0 1 2 2v2.5l5.248-3.062A.5.5 0 0 1 22 7.87v8.196"/><path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2"/><path d="m2 2 20 20"/></svg>',
+    signal: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 4v16"/></svg>',
+    pin: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" x2="12" y1="17" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>',
+    hand: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v0"/><path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>',
+    grid: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>',
+    spotlight: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>',
+    lock: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+    unlock: '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>'
+  };
+
   // DOM References
   const lobbyScreen = document.getElementById('lobby-screen');
   const roomScreen = document.getElementById('room-screen');
@@ -161,10 +175,12 @@
   function syncLobbyButtons() {
     lobbyMicBtn.classList.toggle('off', !audioEnabled);
     lobbyMicBtn.setAttribute('aria-pressed', String(audioEnabled));
+    lobbyMicBtn.querySelector('.icon').innerHTML = audioEnabled ? ICONS.mic : ICONS.micOff;
     lobbyMicBtn.querySelector('.label').textContent = audioEnabled ? 'Mic On' : 'Mic Off';
 
     lobbyCamBtn.classList.toggle('off', !videoEnabled);
     lobbyCamBtn.setAttribute('aria-pressed', String(videoEnabled));
+    lobbyCamBtn.querySelector('.icon').innerHTML = videoEnabled ? ICONS.cam : ICONS.camOff;
     lobbyCamBtn.querySelector('.label').textContent = videoEnabled ? 'Cam On' : 'Cam Off';
     previewOffOverlay.classList.toggle('hidden', videoEnabled);
   }
@@ -289,7 +305,7 @@
     if (dataSaverBtn) {
       dataSaverBtn.classList.toggle('active', dataSaverMode || peers.size + 1 >= 5);
       dataSaverBtn.setAttribute('aria-pressed', String(dataSaverMode));
-      dataSaverBtn.textContent = dataSaverMode ? '📶 Data Saver' : `📶 ${profile.label}`;
+      dataSaverBtn.innerHTML = `${ICONS.signal}<span>${dataSaverMode ? 'Data Saver' : profile.label}</span>`;
     }
 
     for (const { pc } of peers.values()) {
@@ -479,13 +495,13 @@
           <div class="avatar-circle">${(user.name || '?')[0].toUpperCase()}</div>
           <span>${escapeHtml(user.name)}</span>
         </div>
-        <div class="hand-badge hidden">✋ Hand Raised</div>
+        <div class="hand-badge hidden">${ICONS.hand} Hand Raised</div>
         <div class="tile-overlay-bar">
           <span class="tile-name-pill">
-            <span class="mic-state">🎤</span>
+            <span class="mic-state">${ICONS.mic}</span>
             <span class="name-text">${escapeHtml(user.name)}</span>
           </span>
-          <button type="button" class="tile-pin-btn" title="Pin / Unpin">📌 Pin</button>
+          <button type="button" class="tile-pin-btn" title="Pin / Unpin">${ICONS.pin}<span>Pin</span></button>
         </div>
       `;
       tile.querySelector('.tile-pin-btn').addEventListener('click', () => {
@@ -510,7 +526,7 @@
     tile.classList.toggle('sharing', Boolean(state.screenSharing));
     tile.querySelector('.tile-avatar').classList.toggle('hidden', Boolean(state.videoEnabled || state.screenSharing));
     tile.querySelector('.hand-badge').classList.toggle('hidden', !state.handRaised);
-    tile.querySelector('.mic-state').textContent = state.audioEnabled ? '🎤' : '🔇';
+    tile.querySelector('.mic-state').innerHTML = state.audioEnabled ? ICONS.mic : ICONS.micOff;
   }
 
   function updateGridLayout() {
@@ -522,7 +538,7 @@
       const isPinned = pinnedPeerId === id;
       tile.classList.toggle('pinned', isPinned);
       const pinBtn = tile.querySelector('.tile-pin-btn');
-      if (pinBtn) pinBtn.textContent = isPinned ? '📌 Unpin' : '📌 Pin';
+      if (pinBtn) pinBtn.innerHTML = `${ICONS.pin}<span>${isPinned ? 'Unpin' : 'Pin'}</span>`;
     });
   }
 
@@ -565,11 +581,12 @@
   function syncRoomControls() {
     micBtn.classList.toggle('off', !audioEnabled);
     micBtn.setAttribute('aria-pressed', String(audioEnabled));
-    micBtn.querySelector('.dock-icon').textContent = audioEnabled ? '🎤' : '🔇';
+    micBtn.querySelector('.dock-icon').innerHTML = audioEnabled ? ICONS.mic : ICONS.micOff;
     micBtn.querySelector('.dock-label').textContent = audioEnabled ? 'Mute' : 'Unmute';
 
     camBtn.classList.toggle('off', !videoEnabled);
     camBtn.setAttribute('aria-pressed', String(videoEnabled));
+    camBtn.querySelector('.dock-icon').innerHTML = videoEnabled ? ICONS.cam : ICONS.camOff;
     camBtn.querySelector('.dock-label').textContent = videoEnabled ? 'Stop Video' : 'Start Video';
 
     screenBtn.classList.toggle('highlight', screenSharing);
@@ -657,7 +674,7 @@
 
   layoutToggleBtn.addEventListener('click', () => {
     spotlightMode = !spotlightMode;
-    layoutToggleBtn.textContent = spotlightMode ? '⊞ Spotlight' : '⊞ Gallery';
+    layoutToggleBtn.innerHTML = spotlightMode ? `${ICONS.spotlight}<span>Spotlight</span>` : `${ICONS.grid}<span>Gallery</span>`;
     updateGridLayout();
   });
 
@@ -741,12 +758,13 @@
     all.forEach((p) => {
       const li = document.createElement('li');
       li.className = 'participant-row';
-      const badges = `${p.isHost ? ' 👑' : ''}${p.handRaised ? ' ✋' : ''}`;
+      const hostTag = p.isHost ? '<span class="host-pill">Host</span>' : '';
+      const handTag = p.handRaised ? `<span title="Hand Raised">${ICONS.hand}</span>` : '';
       li.innerHTML = `
-        <span>${escapeHtml(p.name)}${badges}</span>
+        <span style="display:inline-flex;align-items:center;gap:6px;">${escapeHtml(p.name)}${hostTag}${handTag}</span>
         <div class="participant-actions">
-          <span>${p.audioEnabled ? '🎤' : '🔇'}</span>
-          <span>${p.videoEnabled ? '📹' : '🚫'}</span>
+          <span>${p.audioEnabled ? ICONS.mic : ICONS.micOff}</span>
+          <span>${p.videoEnabled ? ICONS.cam : ICONS.camOff}</span>
         </div>
       `;
 
@@ -777,7 +795,7 @@
 
   function updateLockUI() {
     lockBadge.classList.toggle('hidden', !isRoomLocked);
-    toggleLockBtn.textContent = isRoomLocked ? '🔓 Unlock Meeting' : '🔒 Lock Meeting';
+    toggleLockBtn.innerHTML = isRoomLocked ? `${ICONS.unlock}<span>Unlock Meeting</span>` : `${ICONS.lock}<span>Lock Meeting</span>`;
   }
 
   socket.on('room-lock-changed', ({ locked }) => {

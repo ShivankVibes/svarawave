@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>SvaraWave — Instant WebRTC Video Conferencing</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -11,7 +12,11 @@
   <main id="lobby-screen" class="lobby-screen active">
     <header class="lobby-header">
       <div class="brand">
-        <div class="brand-badge">🌊</div>
+        <div class="brand-badge" aria-hidden="true">
+          <svg viewBox="0 0 64 64" fill="none">
+            <path d="M14 32v-4a2.5 2.5 0 0 1 5 0v8a2.5 2.5 0 0 1-5 0v-4zm10-9v18a2.5 2.5 0 0 1-5 0V23a2.5 2.5 0 0 1 5 0zm10-7v32a2.5 2.5 0 0 1-5 0V16a2.5 2.5 0 0 1 5 0zm10 7v18a2.5 2.5 0 0 1-5 0V23a2.5 2.5 0 0 1 5 0zm10 5v8a2.5 2.5 0 0 1-5 0v-8a2.5 2.5 0 0 1 5 0z" fill="#FFFFFF"/>
+          </svg>
+        </div>
         <div>
           <span class="brand-name">Svara<span>Wave</span></span>
           <span class="brand-sub">Peer-to-Peer WebRTC Rooms</span>
@@ -33,11 +38,15 @@
           </div>
           <div class="preview-controls">
             <button type="button" id="lobby-mic-btn" class="ctrl-pill active" aria-pressed="true" title="Toggle Microphone">
-              <span class="icon">🎤</span>
+              <span class="icon">
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+              </span>
               <span class="label">Mic On</span>
             </button>
             <button type="button" id="lobby-cam-btn" class="ctrl-pill active" aria-pressed="true" title="Toggle Camera">
-              <span class="icon">📹</span>
+              <span class="icon">
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
+              </span>
               <span class="label">Cam On</span>
             </button>
           </div>
@@ -70,7 +79,10 @@
             <span>Meeting Code</span>
             <div class="code-row">
               <input type="text" id="room-code" placeholder="e.g. team-sync-01" maxlength="40" required>
-              <button type="button" id="gen-code-btn" class="btn-ghost" title="Generate random room code">✨ New Code</button>
+              <button type="button" id="gen-code-btn" class="btn-ghost" title="Generate random room code">
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                New Code
+              </button>
             </div>
           </label>
 
@@ -96,16 +108,35 @@
       <div class="room-meta">
         <span class="live-dot"></span>
         <strong id="room-title">room</strong>
-        <span id="lock-badge" class="badge-lock hidden" title="Room is locked">🔒 Locked</span>
+        <span id="lock-badge" class="badge-lock hidden" title="Room is locked">
+          <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          Locked
+        </span>
         <span id="meeting-timer" class="timer">00:00</span>
       </div>
 
       <div class="room-top-actions">
-        <button type="button" id="data-saver-btn" class="btn-chip" aria-pressed="false" title="Reduce video bitrate for smoother 5+ person calls">📶 Auto HD</button>
-        <button type="button" id="copy-invite-btn" class="btn-chip">🔗 Copy Invite</button>
-        <button type="button" id="layout-toggle-btn" class="btn-chip">⊞ Gallery</button>
-        <button type="button" id="participants-btn" class="btn-chip">👥 <span id="participant-count">1</span></button>
-        <button type="button" id="chat-btn" class="btn-chip">💬 Chat <span id="chat-badge" class="unread-badge hidden">0</span></button>
+        <button type="button" id="data-saver-btn" class="btn-chip" aria-pressed="false" title="Reduce video bitrate for smoother 5+ person calls">
+          <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 4v16"/></svg>
+          <span>Auto HD</span>
+        </button>
+        <button type="button" id="copy-invite-btn" class="btn-chip">
+          <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <span>Copy Invite</span>
+        </button>
+        <button type="button" id="layout-toggle-btn" class="btn-chip">
+          <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+          <span>Gallery</span>
+        </button>
+        <button type="button" id="participants-btn" class="btn-chip">
+          <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span id="participant-count">1</span>
+        </button>
+        <button type="button" id="chat-btn" class="btn-chip">
+          <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Chat</span>
+          <span id="chat-badge" class="unread-badge hidden">0</span>
+        </button>
       </div>
     </header>
 
@@ -125,7 +156,9 @@
             <button type="button" class="drawer-tab active" data-tab="chat">Chat</button>
             <button type="button" class="drawer-tab" data-tab="people">Participants</button>
           </div>
-          <button type="button" id="close-drawer-btn" class="icon-btn" aria-label="Close panel">✕</button>
+          <button type="button" id="close-drawer-btn" class="icon-btn" aria-label="Close panel">
+            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
         </div>
 
         <!-- Chat Tab -->
@@ -140,7 +173,7 @@
         <!-- Participants Tab -->
         <div id="tab-people" class="drawer-content">
           <div id="host-controls-bar" class="host-controls-bar hidden">
-            <button type="button" id="toggle-lock-btn" class="btn-chip full-width">🔒 Lock Meeting</button>
+            <button type="button" id="toggle-lock-btn" class="btn-chip full-width">Lock Meeting</button>
           </div>
           <ul id="participants-list" class="participants-list"></ul>
         </div>
@@ -151,24 +184,34 @@
     <footer class="control-dock">
       <div class="dock-group">
         <button type="button" id="mic-btn" class="dock-btn active" aria-pressed="true">
-          <span class="dock-icon">🎤</span>
+          <span class="dock-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+          </span>
           <span class="dock-label">Mute</span>
         </button>
         <button type="button" id="cam-btn" class="dock-btn active" aria-pressed="true">
-          <span class="dock-icon">📹</span>
+          <span class="dock-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
+          </span>
           <span class="dock-label">Stop Video</span>
         </button>
         <button type="button" id="screen-btn" class="dock-btn" aria-pressed="false">
-          <span class="dock-icon">🖥️</span>
+          <span class="dock-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
+          </span>
           <span class="dock-label">Share Screen</span>
         </button>
         <button type="button" id="hand-btn" class="dock-btn" aria-pressed="false">
-          <span class="dock-icon">✋</span>
+          <span class="dock-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v0"/><path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>
+          </span>
           <span class="dock-label">Raise Hand</span>
         </button>
         <div class="reaction-picker-wrap">
           <button type="button" id="react-toggle-btn" class="dock-btn" popovertarget="reaction-popover">
-            <span class="dock-icon">😊</span>
+            <span class="dock-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/></svg>
+            </span>
             <span class="dock-label">React</span>
           </button>
           <div id="reaction-popover" popover="auto" class="reaction-popover">
@@ -181,7 +224,9 @@
           </div>
         </div>
         <button type="button" id="invite-modal-btn" class="dock-btn" command="show-modal" commandfor="invite-dialog">
-          <span class="dock-icon">➕</span>
+          <span class="dock-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" x2="19" y1="8" y2="14"/><line x1="22" x2="16" y1="11" y2="11"/></svg>
+          </span>
           <span class="dock-label">Invite</span>
         </button>
       </div>
