@@ -43,6 +43,7 @@
   const handBtn = document.getElementById('hand-btn');
   const leaveBtn = document.getElementById('leave-btn');
   const layoutToggleBtn = document.getElementById('layout-toggle-btn');
+  const dataSaverBtn = document.getElementById('data-saver-btn');
 
   // App State
   let localStream = null;
@@ -55,11 +56,15 @@
   let videoEnabled = true;
   let screenSharing = false;
   let handRaised = false;
+  let dataSaverMode = false;
   let pinnedPeerId = null;
   let spotlightMode = false;
   let unreadChat = 0;
   let timerInterval = null;
   let meetingStartMs = 0;
+
+  // Shared AudioContext for lightweight speaker detection (avoids N contexts + 60fps RAF)
+  let sharedAudioCtx = null;
 
   // peerId -> { pc, participant, stream, pendingCandidates, analyserStop }
   const peers = new Map();
@@ -127,9 +132,16 @@
       if (localStream) {
         localStream.getTracks().forEach((t) => t.stop());
       }
+      const videoPreset = {
+        width: { ideal: 640, max: 960 },
+        height: { ideal: 360, max: 540 },
+        frameRate: { ideal: 24, max: 24 }
+      };
       const constraints = {
-        audio: micSelect.value ? { deviceId: { exact: micSelect.value } } : true,
-        video: camSelect.value ? { deviceId: { exact: camSelect.value }, width: { ideal: 1280 }, height: { ideal: 720 } } : { width: { ideal: 1280 }, height: { ideal: 720 } }
+        audio: micSelect.value
+          ? { deviceId: { exact: micSelect.value }, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+          : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: camSelect.value ? { deviceId: { exact: camSelect.value }, ...videoPreset } : videoPreset
       };
       localStream = await navigator.mediaDevices.getUserMedia(constraints);
       localStream.getAudioTracks().forEach((t) => (t.enabled = audioEnabled));
@@ -253,11 +265,73 @@
     }, 1000);
   }
 
+  // ── ADAPTIVE BANDWIDTH & QUALITY SCALING (5+ PEERS) ──────────────
+  function getTargetVideoProfile() {
+    const totalParticipants = peers.size + 1;
+    if (dataSaverMode) {
+      return { maxBitrate: 120000, maxFramerate: 12, scaleResolutionDownBy: 2.0, label: 'Data Saver' };
+    }
+    if (screenSharing) {
+      return { maxBitrate: 900000, maxFramerate: 15, scaleResolutionDownBy: 1.0, label: 'Screen Share' };
+    }
+    if (totalParticipants <= 2) {
+      return { maxBitrate: 1000000, maxFramerate: 24, scaleResolutionDownBy: 1.0, label: 'HD' };
+    }
+    if (totalParticipants <= 4) {
+      return { maxBitrate: 420000, maxFramerate: 20, scaleResolutionDownBy: 1.35, label: 'Balanced' };
+    }
+    // 5+ participants in mesh: cap each upload stream so 4+ simultaneous streams stay lag-free
+    return { maxBitrate: 220000, maxFramerate: 15, scaleResolutionDownBy: 1.8, label: `${totalParticipants}p Optimized` };
+  }
+
+  async function applyAdaptiveVideoQuality() {
+    const profile = getTargetVideoProfile();
+    if (dataSaverBtn) {
+      dataSaverBtn.classList.toggle('active', dataSaverMode || peers.size + 1 >= 5);
+      dataSaverBtn.setAttribute('aria-pressed', String(dataSaverMode));
+      dataSaverBtn.textContent = dataSaverMode ? '📶 Data Saver' : `📶 ${profile.label}`;
+    }
+
+    for (const { pc } of peers.values()) {
+      for (const sender of pc.getSenders()) {
+        if (!sender.track) continue;
+        try {
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+          }
+          if (sender.track.kind === 'video') {
+            params.degradationPreference = 'maintain-framerate';
+            params.encodings[0].maxBitrate = profile.maxBitrate;
+            params.encodings[0].maxFramerate = profile.maxFramerate;
+            params.encodings[0].scaleResolutionDownBy = profile.scaleResolutionDownBy;
+          } else if (sender.track.kind === 'audio') {
+            params.encodings[0].maxBitrate = 48000;
+          }
+          await sender.setParameters(params);
+        } catch (_) {
+          // Some browsers restrict setParameters before negotiation completes
+        }
+      }
+    }
+  }
+
+  dataSaverBtn?.addEventListener('click', () => {
+    dataSaverMode = !dataSaverMode;
+    applyAdaptiveVideoQuality();
+    showToast(dataSaverMode ? 'Data Saver ON (120 kbps/peer)' : 'Auto quality enabled');
+  });
+
   // ── WEBRTC PEER CONNECTIONS ─────────────────────────────────────
   function createPeerConnection(participant, isInitiator) {
     if (peers.has(participant.id)) return peers.get(participant.id);
 
-    const pc = new RTCPeerConnection({ iceServers });
+    const pc = new RTCPeerConnection({
+      iceServers,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceCandidatePoolSize: 4
+    });
     const remoteStream = new MediaStream();
     const peerObj = {
       pc,
@@ -317,11 +391,15 @@
         .catch((err) => console.error('Offer error:', err));
     }
 
+    // Re-scale bitrate for current participant count
+    setTimeout(() => applyAdaptiveVideoQuality(), 400);
+
     return peerObj;
   }
 
   socket.on('peer-joined', ({ participant }) => {
     createPeerConnection(participant, false);
+    applyAdaptiveVideoQuality();
     refreshParticipantsUI();
     appendSystemChat(`${participant.name} joined the meeting.`);
   });
@@ -371,6 +449,7 @@
     if (pinnedPeerId === id) pinnedPeerId = null;
     updateGridLayout();
     refreshParticipantsUI();
+    applyAdaptiveVideoQuality();
   });
 
   socket.on('peer-media-state', ({ id, audioEnabled: a, videoEnabled: v, screenSharing: s, handRaised: h }) => {
@@ -447,32 +526,35 @@
     });
   }
 
-  // Active speaker glow via Web Audio AnalyserNode
+  // Lightweight active speaker glow: 1 shared AudioContext + 200ms poll (5 Hz instead of 60fps RAF)
   function attachSpeakerDetector(id, stream) {
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return null;
-      const ctx = new AudioCtx();
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
+      if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+        sharedAudioCtx = new AudioCtx();
+      }
+      if (sharedAudioCtx.state === 'suspended') {
+        sharedAudioCtx.resume().catch(() => {});
+      }
+      const src = sharedAudioCtx.createMediaStreamSource(stream);
+      const analyser = sharedAudioCtx.createAnalyser();
+      analyser.fftSize = 128;
       src.connect(analyser);
       const buf = new Uint8Array(analyser.frequencyBinCount);
-      let stopped = false;
 
-      const tick = () => {
-        if (stopped) return;
+      const intervalId = setInterval(() => {
         analyser.getByteFrequencyData(buf);
-        const avg = buf.reduce((a, b) => a + b, 0) / buf.length;
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) sum += buf[i];
+        const avg = sum / buf.length;
         const tile = document.getElementById(`tile-${id}`);
         if (tile) tile.classList.toggle('speaking', avg > 18);
-        requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
+      }, 200);
 
       return () => {
-        stopped = true;
-        ctx.close().catch(() => {});
+        clearInterval(intervalId);
+        try { src.disconnect(); } catch (_) {}
       };
     } catch {
       return null;
@@ -536,6 +618,7 @@
         screenSharing = true;
         syncRoomControls();
         broadcastMediaState();
+        applyAdaptiveVideoQuality();
         showToast('Screen sharing started');
       } catch (err) {
         if (err.name !== 'AbortError') showToast('Could not start screen share');
@@ -562,6 +645,7 @@
     screenSharing = false;
     syncRoomControls();
     broadcastMediaState();
+    applyAdaptiveVideoQuality();
     showToast('Screen sharing stopped');
   }
 
