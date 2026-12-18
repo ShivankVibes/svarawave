@@ -74,6 +74,7 @@
 
   // App State
   let localStream = null;
+  let previewReadyPromise = null;
   let screenStream = null;
   let iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
   let iceReadyPromise = null;
@@ -170,30 +171,86 @@
   }
 
   async function initPreviewMedia() {
-    try {
-      if (localStream) {
-        localStream.getTracks().forEach((t) => t.stop());
-      }
-      const videoPreset = {
-        width: { ideal: 640, max: 960 },
-        height: { ideal: 360, max: 540 },
-        frameRate: { ideal: 24, max: 24 }
-      };
-      const constraints = {
-        audio: micSelect.value
+    const run = async () => {
+      try {
+        if (localStream) {
+          localStream.getTracks().forEach((t) => t.stop());
+        }
+        const videoPreset = {
+          width: { ideal: 640, max: 960 },
+          height: { ideal: 360, max: 540 },
+          frameRate: { ideal: 24, max: 24 }
+        };
+        const audioConstraint = micSelect.value
           ? { deviceId: { exact: micSelect.value }, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-          : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: camSelect.value ? { deviceId: { exact: camSelect.value }, ...videoPreset } : videoPreset
-      };
-      localStream = await navigator.mediaDevices.getUserMedia(constraints);
-      localStream.getAudioTracks().forEach((t) => (t.enabled = audioEnabled));
-      localStream.getVideoTracks().forEach((t) => (t.enabled = videoEnabled));
-      previewVideo.srcObject = localStream;
-      previewOffOverlay.classList.toggle('hidden', videoEnabled);
-      await loadDevices();
-    } catch (err) {
-      lobbyError.textContent = 'Camera/microphone permission needed to join with video. You can still join muted.';
-      console.warn('Media preview error:', err);
+          : { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+        const videoConstraint = camSelect.value ? { deviceId: { exact: camSelect.value }, ...videoPreset } : videoPreset;
+
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: videoConstraint });
+        } catch (bothErr) {
+          // Fallback if camera or mic alone is busy/unavailable (e.g. another tab/app holds camera)
+          console.warn('Audio+video getUserMedia failed, trying audio-only/video-only fallback:', bothErr);
+          try {
+            localStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+            videoEnabled = false;
+          } catch (_) {
+            localStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraint });
+            audioEnabled = false;
+          }
+        }
+
+        localStream.getAudioTracks().forEach((t) => (t.enabled = audioEnabled));
+        localStream.getVideoTracks().forEach((t) => (t.enabled = videoEnabled));
+        previewVideo.srcObject = localStream;
+        syncLobbyButtons();
+        await loadDevices();
+        await syncLocalTracksToPeers();
+      } catch (err) {
+        lobbyError.textContent = 'Camera/microphone permission needed to join with video. You can still join muted.';
+        console.warn('Media preview error:', err);
+      }
+    };
+    previewReadyPromise = run();
+    return previewReadyPromise;
+  }
+
+  async function syncLocalTracksToPeers() {
+    if (!localStream || peers.size === 0) return;
+    const audioTrack = localStream.getAudioTracks()[0] || null;
+    const activeVideoTrack = (screenSharing && screenStream?.getVideoTracks()[0])
+      ? screenStream.getVideoTracks()[0]
+      : (localStream.getVideoTracks()[0] || null);
+
+    for (const [peerId, { pc }] of peers.entries()) {
+      let needsRenegotiate = false;
+      for (const t of pc.getTransceivers()) {
+        const kind = t.receiver?.track?.kind || t.sender?.track?.kind;
+        if (kind === 'audio' && audioTrack && t.sender.track !== audioTrack) {
+          await t.sender.replaceTrack(audioTrack).catch(() => {});
+          t.sender.setStreams?.(localStream);
+          if (t.direction === 'recvonly' || t.direction === 'inactive') {
+            t.direction = 'sendrecv';
+            needsRenegotiate = true;
+          }
+        } else if (kind === 'video' && activeVideoTrack && t.sender.track !== activeVideoTrack) {
+          await t.sender.replaceTrack(activeVideoTrack).catch(() => {});
+          t.sender.setStreams?.(screenSharing && screenStream ? screenStream : localStream);
+          if (t.direction === 'recvonly' || t.direction === 'inactive') {
+            t.direction = 'sendrecv';
+            needsRenegotiate = true;
+          }
+        }
+      }
+      if (needsRenegotiate && pc.signalingState === 'stable') {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          socket.emit('webrtc-offer', { to: peerId, sdp: pc.localDescription });
+        } catch (err) {
+          console.warn('Renegotiation error:', err);
+        }
+      }
     }
   }
 
@@ -254,6 +311,9 @@
     }
 
     await ensureIceServersLoaded();
+    if (previewReadyPromise) {
+      await previewReadyPromise;
+    }
 
     socket.emit('join-room', {
       roomId: code,
@@ -379,15 +439,30 @@
   });
 
   // ── WEBRTC PEER CONNECTIONS ─────────────────────────────────────
+  function playRemoteVideoSafely(vid) {
+    if (!vid || !vid.srcObject) return;
+    vid.play().catch((err) => {
+      if (err?.name === 'NotAllowedError') {
+        // Autoplay with unmuted audio was blocked; play muted so video renders immediately, then unmute on tap
+        vid.muted = true;
+        vid.dataset.autoplayMuted = '1';
+        vid.play().catch(() => {});
+        showToast('Tap anywhere to unmute meeting audio');
+      }
+    });
+  }
+
   function createPeerConnection(participant, isInitiator, forceRelay = false) {
     if (!forceRelay && peers.has(participant.id)) return peers.get(participant.id);
 
+    let existingTileStream = null;
     if (forceRelay && peers.has(participant.id)) {
       const old = peers.get(participant.id);
       clearTimeout(old.relayTimer);
       old.analyserStop?.();
       old.pc.close();
       peers.delete(participant.id);
+      existingTileStream = null;
     }
 
     const pc = new RTCPeerConnection({
@@ -397,7 +472,7 @@
       rtcpMuxPolicy: 'require',
       iceCandidatePoolSize: 4
     });
-    const remoteStream = new MediaStream();
+    const remoteStream = existingTileStream || new MediaStream();
     const peerObj = {
       pc,
       participant,
@@ -405,22 +480,12 @@
       pendingCandidates: [],
       analyserStop: null,
       relayTimer: null,
-      forceRelay
+      forceRelay,
+      iceRestartAttempted: false
     };
     peers.set(participant.id, peerObj);
 
-    // Phase 2: Auto-escalate to port-443 TLS TURN relay if direct P2P/STUN stalls >7s
-    if (isInitiator && !forceRelay) {
-      peerObj.relayTimer = setTimeout(() => {
-        const st = pc.iceConnectionState;
-        if (st !== 'connected' && st !== 'completed' && peers.has(participant.id)) {
-          console.warn(`ICE still "${st}" after 7s for ${participant.id}; escalating to TURN relay...`);
-          createPeerConnection(participant, true, true);
-        }
-      }, 7000);
-    }
-
-    // Attach local tracks or recvonly/sendrecv transceivers so audio, video, and screen share ALWAYS negotiate
+    // Attach local tracks or sendrecv transceivers so audio, video, and screen share ALWAYS negotiate
     const audioTrack = localStream?.getAudioTracks()[0] || null;
     const activeVideoTrack = (screenSharing && screenStream?.getVideoTracks()[0])
       ? screenStream.getVideoTracks()[0]
@@ -430,13 +495,13 @@
       if (audioTrack) {
         pc.addTrack(audioTrack, localStream);
       } else {
-        pc.addTransceiver('audio', { direction: 'recvonly' });
+        pc.addTransceiver('audio', { direction: 'sendrecv' });
       }
 
       if (activeVideoTrack) {
         pc.addTrack(activeVideoTrack, screenSharing && screenStream ? screenStream : localStream);
       } else {
-        // Keep sendrecv transceiver so screen sharing works even if user has no camera
+        // Keep sendrecv transceiver so screen sharing / late camera works even if user has no camera initially
         pc.addTransceiver('video', { direction: 'sendrecv' });
       }
     }
@@ -445,32 +510,34 @@
 
     pc.ontrack = (event) => {
       const track = event.track;
+      let added = false;
       if (track && !remoteStream.getTracks().some((rt) => rt.id === track.id)) {
         remoteStream.addTrack(track);
+        added = true;
       }
       if (event.streams?.[0]) {
         event.streams[0].getTracks().forEach((t) => {
           if (!remoteStream.getTracks().some((rt) => rt.id === t.id)) {
             remoteStream.addTrack(t);
+            added = true;
           }
         });
       }
 
       const vid = document.querySelector(`#tile-${CSS.escape(participant.id)} video`);
       if (vid) {
-        if (vid.srcObject !== remoteStream) {
+        if (vid.srcObject !== remoteStream || added) {
+          // Re-attach srcObject when tracks are added so Safari/Chrome always render newly arrived tracks
           vid.srcObject = remoteStream;
         }
-        vid.play().catch(() => {
-          showToast('Tap anywhere to enable meeting audio');
-        });
+        playRemoteVideoSafely(vid);
       }
 
       if (track?.kind === 'video') {
-        track.onunmute = () => {
-          const tile = document.getElementById(`tile-${participant.id}`);
-          if (tile) tile.querySelector('.tile-avatar')?.classList.add('hidden');
-        };
+        const refreshAvatar = () => updateTileUI(participant.id, peerObj.participant);
+        track.onunmute = refreshAvatar;
+        track.onended = refreshAvatar;
+        if (!track.muted) refreshAvatar();
       }
 
       if (!peerObj.analyserStop && remoteStream.getAudioTracks().length > 0) {
@@ -484,13 +551,14 @@
       const connEl = tile?.querySelector('.conn-badge');
       if (st === 'connected' || st === 'completed') {
         clearTimeout(peerObj.relayTimer);
+        updateTileUI(participant.id, peerObj.participant);
       }
       if (connEl) {
         if (st === 'connected' || st === 'completed') {
           connEl.textContent = '';
           connEl.classList.add('hidden');
         } else if (st === 'failed') {
-          connEl.textContent = 'Connection failed (retrying via relay...)';
+          connEl.textContent = 'Connection failed (retrying...)';
           connEl.classList.remove('hidden');
         } else if (st === 'checking' || st === 'new') {
           connEl.textContent = forceRelay ? 'Connecting via Relay...' : 'Connecting...';
@@ -499,14 +567,16 @@
       }
       if (st === 'failed' && isInitiator) {
         clearTimeout(peerObj.relayTimer);
-        if (!forceRelay) {
-          createPeerConnection(participant, true, true);
-        } else if (pc.restartIce) {
+        if (!peerObj.iceRestartAttempted && pc.restartIce) {
+          peerObj.iceRestartAttempted = true;
           pc.restartIce();
           pc.createOffer({ iceRestart: true })
             .then((offer) => pc.setLocalDescription(offer))
             .then(() => socket.emit('webrtc-offer', { to: participant.id, sdp: pc.localDescription }))
             .catch(() => {});
+        } else if (!forceRelay) {
+          // Last resort: recreate both sides' RTCPeerConnections with TURN relay only
+          createPeerConnection(participant, true, true);
         }
       }
     };
@@ -526,7 +596,7 @@
       pc.createOffer()
         .then((offer) => pc.setLocalDescription(offer))
         .then(() => {
-          socket.emit('webrtc-offer', { to: participant.id, sdp: pc.localDescription });
+          socket.emit('webrtc-offer', { to: participant.id, sdp: pc.localDescription, reset: forceRelay });
         })
         .catch((err) => console.error('Offer error:', err));
     }
@@ -538,58 +608,88 @@
   }
 
   socket.on('peer-joined', ({ participant }) => {
-    createPeerConnection(participant, false);
+    const existing = peers.get(participant.id);
+    if (existing) {
+      existing.participant = participant;
+      renderVideoTile({ ...participant, isLocal: false }, existing.stream);
+    } else {
+      createPeerConnection(participant, false);
+    }
     applyAdaptiveVideoQuality();
     refreshParticipantsUI();
     appendSystemChat(`${participant.name} joined the meeting.`);
   });
 
-  socket.on('webrtc-offer', async ({ from, sdp }) => {
-    let peerObj = peers.get(from);
-    if (!peerObj) {
-      peerObj = createPeerConnection({ id: from, name: 'Participant', audioEnabled: true, videoEnabled: true }, false);
-    }
-    const { pc } = peerObj;
-    await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-
-    // Ensure responder's audio/video tracks are bound to the negotiated transceivers
-    const audioTrack = localStream?.getAudioTracks()[0] || null;
-    const activeVideoTrack = (screenSharing && screenStream?.getVideoTracks()[0])
-      ? screenStream.getVideoTracks()[0]
-      : (localStream?.getVideoTracks()[0] || null);
-
-    for (const t of pc.getTransceivers()) {
-      const kind = t.receiver?.track?.kind;
-      if (kind === 'audio' && audioTrack && !t.sender.track) {
-        await t.sender.replaceTrack(audioTrack).catch(() => {});
-        t.direction = 'sendrecv';
-      } else if (kind === 'video' && activeVideoTrack && !t.sender.track) {
-        await t.sender.replaceTrack(activeVideoTrack).catch(() => {});
-        t.direction = 'sendrecv';
+  socket.on('webrtc-offer', async ({ from, sdp, reset }) => {
+    try {
+      if (reset && peers.has(from)) {
+        const old = peers.get(from);
+        const savedParticipant = old.participant;
+        clearTimeout(old.relayTimer);
+        old.analyserStop?.();
+        old.pc.close();
+        peers.delete(from);
+        createPeerConnection(savedParticipant, false);
       }
-    }
 
-    while (peerObj.pendingCandidates.length) {
-      await pc.addIceCandidate(new RTCIceCandidate(peerObj.pendingCandidates.shift()));
+      let peerObj = peers.get(from);
+      if (!peerObj) {
+        peerObj = createPeerConnection({ id: from, name: 'Participant', audioEnabled: true, videoEnabled: true }, false);
+      }
+      const { pc } = peerObj;
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+
+      // Ensure responder's audio/video tracks are bound to the negotiated transceivers
+      const audioTrack = localStream?.getAudioTracks()[0] || null;
+      const activeVideoTrack = (screenSharing && screenStream?.getVideoTracks()[0])
+        ? screenStream.getVideoTracks()[0]
+        : (localStream?.getVideoTracks()[0] || null);
+
+      for (const t of pc.getTransceivers()) {
+        const kind = t.receiver?.track?.kind;
+        if (kind === 'audio' && audioTrack && !t.sender.track) {
+          await t.sender.replaceTrack(audioTrack).catch(() => {});
+          t.sender.setStreams?.(localStream);
+          t.direction = 'sendrecv';
+        } else if (kind === 'video' && activeVideoTrack && !t.sender.track) {
+          await t.sender.replaceTrack(activeVideoTrack).catch(() => {});
+          t.sender.setStreams?.(screenSharing && screenStream ? screenStream : localStream);
+          t.direction = 'sendrecv';
+        }
+      }
+
+      while (peerObj.pendingCandidates.length) {
+        await pc.addIceCandidate(new RTCIceCandidate(peerObj.pendingCandidates.shift())).catch(() => {});
+      }
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit('webrtc-answer', { to: from, sdp: pc.localDescription });
+    } catch (err) {
+      console.error('webrtc-offer handling error:', err);
     }
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    socket.emit('webrtc-answer', { to: from, sdp: pc.localDescription });
   });
 
-  // Unlock remote media playback on first user interaction if browser autoplay blocked it
+  // Unlock remote media playback / unmute autoplay-muted video on first user interaction
   document.addEventListener('pointerdown', () => {
     document.querySelectorAll('.video-tile:not(.local) video').forEach((v) => {
+      if (v.dataset.autoplayMuted === '1') {
+        v.muted = false;
+        delete v.dataset.autoplayMuted;
+      }
       if (v.paused && v.srcObject) v.play().catch(() => {});
     });
   }, { passive: true });
 
   socket.on('webrtc-answer', async ({ from, sdp }) => {
-    const peerObj = peers.get(from);
-    if (!peerObj) return;
-    await peerObj.pc.setRemoteDescription(new RTCSessionDescription(sdp));
-    while (peerObj.pendingCandidates.length) {
-      await peerObj.pc.addIceCandidate(new RTCIceCandidate(peerObj.pendingCandidates.shift()));
+    try {
+      const peerObj = peers.get(from);
+      if (!peerObj) return;
+      await peerObj.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      while (peerObj.pendingCandidates.length) {
+        await peerObj.pc.addIceCandidate(new RTCIceCandidate(peerObj.pendingCandidates.shift())).catch(() => {});
+      }
+    } catch (err) {
+      console.error('webrtc-answer handling error:', err);
     }
   });
 
@@ -658,11 +758,27 @@
         pinnedPeerId = pinnedPeerId === user.id ? null : user.id;
         updateGridLayout();
       });
+      const vidEl = tile.querySelector('video');
+      if (!user.isLocal && vidEl) {
+        const onFrameReady = () => {
+          const current = peers.get(user.id)?.participant || user;
+          updateTileUI(user.id, current);
+        };
+        vidEl.addEventListener('loadeddata', onFrameReady);
+        vidEl.addEventListener('playing', onFrameReady);
+      }
       videoStage.appendChild(tile);
+    } else {
+      const nameEl = tile.querySelector('.name-text');
+      const avatarNameEl = tile.querySelector('.tile-avatar > span');
+      const avatarCircleEl = tile.querySelector('.avatar-circle');
+      if (nameEl) nameEl.textContent = user.name;
+      if (avatarNameEl) avatarNameEl.textContent = user.name;
+      if (avatarCircleEl) avatarCircleEl.textContent = (user.name || '?')[0].toUpperCase();
     }
 
     const vid = tile.querySelector('video');
-    if (stream && vid.srcObject !== stream) {
+    if (stream && stream.getTracks().length > 0 && vid.srcObject !== stream) {
       vid.srcObject = stream;
     }
 
@@ -674,7 +790,14 @@
     const tile = document.getElementById(`tile-${id}`);
     if (!tile) return;
     tile.classList.toggle('sharing', Boolean(state.screenSharing));
-    tile.querySelector('.tile-avatar').classList.toggle('hidden', Boolean(state.videoEnabled || state.screenSharing));
+    const wantsVideo = Boolean(state.videoEnabled || state.screenSharing);
+    let hasLiveVideo = wantsVideo;
+    if (id !== 'local' && wantsVideo) {
+      const vid = tile.querySelector('video');
+      const tracks = vid?.srcObject?.getVideoTracks?.() || [];
+      hasLiveVideo = (vid && vid.readyState >= 2) || tracks.some((t) => t.readyState === 'live' && !t.muted);
+    }
+    tile.querySelector('.tile-avatar').classList.toggle('hidden', hasLiveVideo);
     tile.querySelector('.hand-badge').classList.toggle('hidden', !state.handRaised);
     tile.querySelector('.mic-state').innerHTML = state.audioEnabled ? ICONS.mic : ICONS.micOff;
   }

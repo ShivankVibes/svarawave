@@ -595,9 +595,9 @@ io.on('connection', (socket) => {
   });
 
   // WebRTC signaling relay
-  socket.on('webrtc-offer', ({ to, sdp }) => {
+  socket.on('webrtc-offer', ({ to, sdp, reset }) => {
     if (!currentRoomId || !to) return;
-    io.to(to).emit('webrtc-offer', { from: socket.id, sdp });
+    io.to(to).emit('webrtc-offer', { from: socket.id, sdp, reset: Boolean(reset) });
   });
 
   socket.on('webrtc-answer', ({ to, sdp }) => {
